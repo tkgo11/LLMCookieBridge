@@ -236,6 +236,14 @@ class LLMCookieBridge:
     async def refresh(self, force: bool = False) -> None:
         await self.provider.refresh(force=force)
 
+    async def verify(self, force: bool = False) -> None:
+        """Run the adapter's session check, raising VerificationError on failure.
+
+        Adapters may use cached auth state unless forced. For legacy adapters
+        that only check for local credentials, verification has the same scope.
+        """
+        await self.provider.verify(force=force)
+
     async def chat(self, message: str, **kwargs: Any) -> ChatResponse:
         return await self.provider.chat(message, **kwargs)
 
