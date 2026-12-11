@@ -14,21 +14,20 @@ from ..utils import (
     nested_get,
     parse_length_prefixed_json_frames,
 )
-from .base import BaseProvider
+from ..verification import VerificationError, VerificationFailure
+from .base import VerifiedProvider
 
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 
 
-class GeminiProvider(BaseProvider):
+class GeminiProvider(VerifiedProvider):
     provider_name = "gemini"
     default_base_url = "https://gemini.google.com"
 
-    async def refresh(self, force: bool = False) -> None:
+    async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("access_token") and not force:
             return
-        response = await self.client.get("/app")
-        if response.status_code >= 400:
-            raise AuthenticationError("Gemini bootstrap failed")
+        response = await self._verify_get("/app", auth_message="Gemini bootstrap failed")
         text = response.text
         patterns = {
             "access_token": r'"SNlM0e":\s*"(.*?)"',
@@ -43,7 +42,13 @@ class GeminiProvider(BaseProvider):
             if match:
                 extracted[key] = match.group(1)
         if "access_token" not in extracted:
-            raise AuthenticationError("Gemini SNlM0e token not found in app bootstrap")
+            message = "Gemini SNlM0e token not found in app bootstrap"
+            raise VerificationError(
+                self.provider_name,
+                VerificationFailure.PROVIDER_CHANGED,
+                message,
+                status_code=response.status_code,
+            ) from AuthenticationError(message)
         self._auth_state.update(extracted)
 
     def _build_inner_request(self, prompt: str) -> list[Any]:
