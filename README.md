@@ -128,6 +128,8 @@ pip install llm-cookie-bridge
 
 ## Quick start
 
+Set `CHATGPT_SESSION_TOKEN` in your environment, then run:
+
 ```python
 import asyncio
 import os
@@ -161,10 +163,10 @@ asyncio.run(main())
 class ChatResponse:
     provider: str
     text: str
-    conversation_id: str | None
-    message_id: str | None
-    raw_events: list[Any]
-    metadata: dict[str, Any]
+    conversation_id: str | None = None
+    message_id: str | None = None
+    raw_events: list[Any] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 ```
 
 `stream()` yields `ChatChunk` objects:
@@ -365,11 +367,16 @@ The callback may return:
 
 ## API overview
 
+The package exports `LLMCookieBridge`, `ChatResponse`, `ChatChunk`,
+`CookieRefreshResult`, `BridgeError`, `AuthenticationError`, `ParseError`,
+`ProviderResponseError`, and `RateLimitError`.
+
 ### Factory
 
 ```python
-bridge = LLMCookieBridge.create(
+def create(
     provider,
+    *,
     cookies=None,
     cookie_header=None,
     headers=None,
@@ -379,7 +386,7 @@ bridge = LLMCookieBridge.create(
     allow_custom_base_url=False,
     follow_redirects=False,
     **provider_kwargs,
-)
+): ...
 ```
 
 ### Lifecycle
