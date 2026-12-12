@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from random import uniform
 from typing import Any, Self
 from urllib.parse import urlparse
 
@@ -25,6 +29,20 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 RESERVED_HEADERS = {"authorization", "cookie", "host", "origin", "referer"}
+_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _retry_after_seconds(value: str) -> float | None:
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def _validated_base_url(
@@ -73,7 +91,24 @@ class BaseProvider(ABC):
         refresh_callback: RefreshCallback | None = None,
         allow_custom_base_url: bool = False,
         follow_redirects: bool = False,
+        retry_max_attempts: int = 3,
+        retry_base_delay: float = 0.5,
+        retry_max_delay: float = 10.0,
+        retry_jitter: float = 0.25,
     ) -> None:
+        if type(retry_max_attempts) is not int or retry_max_attempts < 1:
+            raise ValueError("retry_max_attempts must be a positive integer")
+        for name, delay in (
+            ("retry_base_delay", retry_base_delay),
+            ("retry_max_delay", retry_max_delay),
+            ("retry_jitter", retry_jitter),
+        ):
+            if not isfinite(delay) or delay < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        self._retry_max_attempts = retry_max_attempts
+        self._retry_base_delay = retry_base_delay
+        self._retry_max_delay = retry_max_delay
+        self._retry_jitter = retry_jitter
         self.base_url = _validated_base_url(
             self.default_base_url,
             base_url,
@@ -179,44 +214,68 @@ class BaseProvider(ABC):
         retry_on_auth: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
-        response = await self._client.request(method, url, **kwargs)
-        if retry_on_auth and response.status_code in {401, 403}:
-            await response.aclose()
-            await self._recover_auth()
-            response = await self._client.request(method, url, **kwargs)
-        if response.status_code >= 400:
-            raise ProviderResponseError(self.provider_name, response.status_code, response.text[:500])
-        return response
+        async with self._request_with_retries(
+            method, url, retry_on_auth=retry_on_auth, stream=False, **kwargs
+        ) as response:
+            await response.aread()
+            return response
 
-    @asynccontextmanager
-    async def stream_request(
+    def stream_request(
         self,
         method: str,
         url: str,
         *,
         retry_on_auth: bool = True,
         **kwargs: Any,
+    ) -> AbstractAsyncContextManager[httpx.Response]:
+        return self._request_with_retries(
+            method, url, retry_on_auth=retry_on_auth, stream=True, **kwargs
+        )
+
+    @asynccontextmanager
+    async def _request_with_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry_on_auth: bool,
+        stream: bool,
+        **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
-        async with self._client.stream(method, url, **kwargs) as response:
-            if retry_on_auth and response.status_code in {401, 403}:
-                await response.aread()
+        retries_left = self._retry_max_attempts - 1
+        backoff = min(self._retry_base_delay, self._retry_max_delay)
+        replayable = (
+            isinstance(kwargs.get("content"), (str, bytes, type(None)))
+            and isinstance(kwargs.get("data"), (Mapping, str, bytes, type(None)))
+            and not kwargs.get("files")
+        )
+        # Allow one extra send for authentication recovery without spending a retry.
+        for _ in range(self._retry_max_attempts + int(retry_on_auth)):
+            delay = None
+            async with self._client.stream(method, url, **kwargs) as response:
+                status = response.status_code
+                if status < 400:
+                    yield response
+                    return
+
+                recover_auth = retry_on_auth and status in {401, 403}
+                if recover_auth:
+                    await response.aread()
+                elif replayable and retries_left and status in _RETRYABLE_STATUSES:
+                    delay = _retry_after_seconds(response.headers.get("Retry-After", ""))
+                    if delay is None:
+                        jitter = min(self._retry_jitter, self._retry_max_delay - backoff)
+                        delay = min(self._retry_max_delay, backoff + uniform(0.0, jitter))
+
+                if not recover_auth and (delay is None or delay > self._retry_max_delay):
+                    body = await response.aread()
+                    message = body.decode(errors="ignore") if stream else response.text
+                    raise ProviderResponseError(self.provider_name, status, message[:500])
+
+            if delay is None:
+                retry_on_auth = False
                 await self._recover_auth()
             else:
-                if response.status_code >= 400:
-                    body = await response.aread()
-                    raise ProviderResponseError(
-                        self.provider_name,
-                        response.status_code,
-                        body.decode(errors="ignore")[:500],
-                    )
-                yield response
-                return
-        async with self._client.stream(method, url, **kwargs) as retry_response:
-            if retry_response.status_code >= 400:
-                body = await retry_response.aread()
-                raise ProviderResponseError(
-                    self.provider_name,
-                    retry_response.status_code,
-                    body.decode(errors="ignore")[:500],
-                )
-            yield retry_response
+                retries_left -= 1
+                backoff = min(self._retry_max_delay, backoff * 2)
+                await asyncio.sleep(delay)

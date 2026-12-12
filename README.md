@@ -412,6 +412,22 @@ async for chunk in bridge.stream(message, **kwargs):
 | `refresh_callback` | Callback invoked on auth recovery paths |
 | `allow_custom_base_url` | Required for cross-host authenticated overrides |
 | `follow_redirects` | Disabled by default for safer authenticated behavior |
+| `retry_max_attempts` | Total HTTP attempts per request, including the initial attempt. Defaults to `3`. Set to `1` to disable transient retries. |
+| `retry_base_delay` | Initial exponential backoff in seconds. Defaults to `0.5`. |
+| `retry_max_delay` | Maximum delay for any retry in seconds. Defaults to `10.0`. |
+| `retry_jitter` | Maximum random time added to each backoff in seconds, within the delay cap. Defaults to `0.25`. Set to `0.0` to disable jitter. |
+
+Pass these options to a provider constructor or to `LLMCookieBridge.create(...)`.
+The attempt limit must be a positive integer and delays must be finite and non-negative.
+
+Both buffered and streaming requests retry HTTP 429, 500, 502, 503, and 504 for
+replayable request bodies, including chat POSTs. Iterator and multipart uploads are
+excluded from transient retries. A valid `Retry-After` (seconds or HTTP-date) takes
+precedence over backoff. If it exceeds the delay cap, the bridge raises
+`ProviderResponseError` for that response. Invalid headers use exponential backoff
+with jitter. A 401 or 403 still allows one authentication recovery independently
+of the attempt limit. Once a response stream is handed to the caller, any read
+failure propagates to the caller.
 
 ---
 
