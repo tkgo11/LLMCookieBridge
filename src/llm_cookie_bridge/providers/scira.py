@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json, random_uuid
 from .base import BaseProvider
@@ -69,7 +70,7 @@ class SciraProvider(BaseProvider):
                 "referer": f"{self.base_url}/",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 line = line.strip()
                 if not line:
                     continue

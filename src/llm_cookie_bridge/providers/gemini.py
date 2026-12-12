@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_text
 from ..types import ChatChunk
 from ..utils import (
     compact_json,
@@ -130,7 +131,7 @@ class GeminiProvider(BaseProvider):
             headers=headers,
             data=data,
         ) as response:
-            async for text in response.aiter_text():
+            async for text in iter_text(response):
                 buffer += text
                 frames, buffer = parse_length_prefixed_json_frames(buffer)
                 for chunk in self._extract_chunks(frames, state):

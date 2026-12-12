@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json
 from .base import BaseProvider
@@ -112,7 +113,7 @@ class PiProvider(BaseProvider):
                 "referer": f"{self.base_url}/talk",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if line.startswith("data: "):
                     raw = line[6:]
                     try:

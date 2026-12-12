@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from ..sse import iter_lines
+
 
 async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
     """Yield parsed JSON objects from a ``data:``-style SSE response.
@@ -13,7 +15,7 @@ async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
     Terminates early on the conventional ``data: [DONE]`` sentinel and skips
     non-JSON payload lines.
     """
-    async for line in response.aiter_lines():
+    async for line in iter_lines(response):
         if not line:
             continue
         if not line.startswith("data:"):
@@ -31,7 +33,7 @@ async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
 
 async def iter_jsonl(response: httpx.Response) -> AsyncIterator[Any]:
     """Yield parsed JSON objects from a newline-delimited JSON response."""
-    async for line in response.aiter_lines():
+    async for line in iter_lines(response):
         line = line.strip()
         if not line:
             continue
