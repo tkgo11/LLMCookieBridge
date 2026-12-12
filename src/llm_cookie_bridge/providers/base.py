@@ -38,7 +38,9 @@ def _validated_base_url(
         return base_url
     expected = urlparse(default_base_url)
     candidate = urlparse(base_url)
-    if candidate.scheme != "https" or candidate.hostname != expected.hostname:
+    candidate_host = (candidate.hostname or "").removesuffix(".")
+    expected_host = (expected.hostname or "").removesuffix(".")
+    if candidate.scheme != "https" or candidate_host != expected_host:
         raise ValueError(
             f"Refusing custom base_url for authenticated provider; expected https://{expected.hostname}"
         )

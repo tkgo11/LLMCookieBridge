@@ -210,6 +210,14 @@ LLMCookieBridge.create("openrouter", auth_token=os.environ["OPENROUTER_API_KEY"]
 LLMCookieBridge.create("duckai")
 ```
 
+`cookie_header` accepts a request `Cookie` header, not a `Set-Cookie` response.
+Whitespace around names and values is trimmed, quoted values retain their quotes, and
+the last occurrence of a duplicate name wins. Malformed headers, control
+characters, non-ASCII characters, and recognizable Set-Cookie attributes after a cookie raise
+`ParseError` without including the header. Attribute names in that position
+are therefore reserved even if intended as ordinary cookie names. Cookie
+headers contain no domain information; copy them only from the intended host.
+
 | `create()` name | Product | Auth | How to get credentials |
 | --- | --- | --- | --- |
 | `gemini` | Google Gemini | cookies | `__Secure-1PSID`, `__Secure-1PSIDTS` from gemini.google.com |
