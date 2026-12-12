@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator
 from typing import Any, Literal, Self
 
 import httpx
 
+from .exceptions import BridgeError
 from .providers import (
     AbacusProvider,
     AI360Provider,
@@ -240,8 +242,24 @@ class LLMCookieBridge:
         return await self.provider.chat(message, **kwargs)
 
     async def stream(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
-        async for chunk in self.provider.stream_chat(message, **kwargs):
-            yield chunk
+        stream = self.provider.stream_chat(message, **kwargs)
+        try:
+            while True:
+                started = time.monotonic()
+                try:
+                    chunk = await anext(stream)
+                except StopAsyncIteration:
+                    return
+                except (TimeoutError, httpx.TimeoutException) as exc:
+                    elapsed = time.monotonic() - started
+                    raise BridgeError(
+                        f"{self.provider.provider_name} stream timed out after {elapsed:.3f} seconds waiting for data"
+                    ) from exc
+                yield chunk
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
 
     async def aclose(self) -> None:
         await self.provider.close()

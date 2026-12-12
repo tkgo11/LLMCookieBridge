@@ -198,6 +198,7 @@ class BaseProvider(ABC):
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
         async with self._client.stream(method, url, **kwargs) as response:
+            response.extensions["llm_cookie_bridge_provider"] = self.provider_name
             if retry_on_auth and response.status_code in {401, 403}:
                 await response.aread()
                 await self._recover_auth()
@@ -212,6 +213,7 @@ class BaseProvider(ABC):
                 yield response
                 return
         async with self._client.stream(method, url, **kwargs) as retry_response:
+            retry_response.extensions["llm_cookie_bridge_provider"] = self.provider_name
             if retry_response.status_code >= 400:
                 body = await retry_response.aread()
                 raise ProviderResponseError(

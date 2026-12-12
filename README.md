@@ -400,6 +400,22 @@ async for chunk in bridge.stream(message, **kwargs):
     ...
 ```
 
+When stopping a stream early, close it promptly to release its response. For example:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(bridge.stream("Hello")) as chunks:
+    async for chunk in chunks:
+        if chunk.text:
+            break
+```
+
+A stream timeout raises `BridgeError` after any chunks already delivered. The
+bridge does not retry a partially delivered stream; a new call starts a new
+provider request, so callers should discard or reconcile earlier output when
+retrying.
+
 ### Common constructor arguments
 
 | Argument | Description |
