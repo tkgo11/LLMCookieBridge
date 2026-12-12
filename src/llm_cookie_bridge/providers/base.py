@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import enum
+import functools
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -57,6 +59,12 @@ def _sanitize_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return sanitized
 
 
+class _RefreshMode(enum.IntEnum):
+    IF_NEEDED = 0
+    AUTHENTICATE = 1
+    RECOVER = 2
+
+
 class BaseProvider(ABC):
     provider_name = "base"
     default_base_url = ""
@@ -80,7 +88,8 @@ class BaseProvider(ABC):
             allow_custom_base_url,
         )
         self.refresh_callback = refresh_callback
-        self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_mode = _RefreshMode.IF_NEEDED
         self._auth_state: dict[str, Any] = {}
         self._conversation_id: str | None = None
         self._message_id: str | None = None
@@ -126,15 +135,60 @@ class BaseProvider(ABC):
 
     async def ensure_authenticated(self, force: bool = False) -> None:
         if force or not self._auth_state:
-            async with self._refresh_lock:
-                if force or not self._auth_state:
-                    try:
-                        await self.refresh(force=force)
-                    except AuthenticationError:
-                        refreshed = await self._apply_refresh_callback()
-                        if not refreshed:
-                            raise
-                        await self.refresh(force=True)
+            await self._run_auth_refresh(
+                functools.partial(self._bootstrap_auth, force=force), _RefreshMode.AUTHENTICATE
+            )
+        elif self._refresh_task is not None:
+            await asyncio.shield(self._refresh_task)
+
+    async def _bootstrap_auth(self, *, force: bool) -> None:
+        try:
+            await self.refresh(force=force)
+        except AuthenticationError:
+            if not await self._apply_refresh_callback():
+                raise
+            await self.refresh(force=True)
+
+    async def _refresh_session(self, force: bool) -> None:
+        mode = _RefreshMode.AUTHENTICATE if force or not self._auth_state else _RefreshMode.IF_NEEDED
+        await self._run_auth_refresh(functools.partial(self.refresh, force=force), mode)
+
+    async def _run_auth_refresh(
+        self, refresh: Callable[[], Awaitable[None]], mode: _RefreshMode
+    ) -> None:
+        while (task := self._refresh_task) is not None and not task.done():
+            # Recovery needs the cookie callback, and a forced refresh cannot share a no-op.
+            satisfies_request = self._refresh_mode >= mode
+            await asyncio.shield(task)
+            if satisfies_request:
+                return
+
+        self._refresh_mode = mode
+        task = self._refresh_task = asyncio.create_task(self._refresh_with_rollback(refresh))
+        task.add_done_callback(self._finish_auth_refresh)
+        # Cancelling a caller leaves the shared refresh running for other callers.
+        await asyncio.shield(task)
+
+    def _finish_auth_refresh(self, task: asyncio.Task[None]) -> None:
+        if self._refresh_task is task:
+            self._refresh_task = None
+        if not task.cancelled():
+            task.exception()  # Retrieve the error even if all callers were cancelled.
+
+    async def _refresh_with_rollback(self, refresh: Callable[[], Awaitable[None]]) -> None:
+        cookies = httpx.Cookies(self.client.cookies)
+        auth_state = self._auth_state.copy()
+        headers = self.client.headers.copy()
+        try:
+            await refresh()
+        except BaseException:
+            self.client.cookies.clear()
+            self.client.cookies.update(cookies)
+            self._auth_state.clear()
+            self._auth_state.update(auth_state)
+            self.client.headers.clear()
+            self.client.headers.update(headers)
+            raise
 
     @abstractmethod
     async def refresh(self, force: bool = False) -> None:
@@ -166,6 +220,9 @@ class BaseProvider(ABC):
         )
 
     async def _recover_auth(self) -> None:
+        await self._run_auth_refresh(self._refresh_after_rejection, _RefreshMode.RECOVER)
+
+    async def _refresh_after_rejection(self) -> None:
         refreshed = await self._apply_refresh_callback()
         await self.refresh(force=True)
         if not self._auth_state and not refreshed:

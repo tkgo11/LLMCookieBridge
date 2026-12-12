@@ -234,7 +234,7 @@ class LLMCookieBridge:
         return cls(instance)
 
     async def refresh(self, force: bool = False) -> None:
-        await self.provider.refresh(force=force)
+        await self.provider._refresh_session(force)
 
     async def chat(self, message: str, **kwargs: Any) -> ChatResponse:
         return await self.provider.chat(message, **kwargs)
