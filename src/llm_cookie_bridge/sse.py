@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from .redaction import redact
+
 
 @dataclass(slots=True)
 class SSEEvent:
@@ -12,6 +14,10 @@ class SSEEvent:
     data: str = ""
     id: str | None = None
     retry: int | None = None
+
+    def __repr__(self) -> str:
+        return (f"SSEEvent(event={redact(self.event)!r}, data={redact(self.data)!r}, "
+                f"id={redact(self.id) if self.id is not None else None!r}, retry={self.retry!r})")
 
 
 async def iter_sse(response: httpx.Response) -> AsyncIterator[SSEEvent]:

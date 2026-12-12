@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 import time
 from collections.abc import AsyncIterator
@@ -91,7 +93,7 @@ class PhindProvider(BaseProvider):
             if response.status_code >= 400:
                 body = await response.aread()
                 raise AuthenticationError(
-                    f"Phind API error {response.status_code}: {body.decode(errors='ignore')[:300]}"
+                    f"Phind API error {response.status_code}: {redact(body.decode(errors='ignore'))}"
                 )
 
             async for line in response.aiter_lines():

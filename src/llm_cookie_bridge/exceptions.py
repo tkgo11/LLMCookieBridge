@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .redaction import redact
+
 
 class BridgeError(Exception):
     """Base exception for llm-cookie-bridge."""
@@ -13,6 +15,7 @@ class ProviderResponseError(BridgeError):
     """Raised when a provider returns a non-successful response."""
 
     def __init__(self, provider: str, status_code: int, message: str) -> None:
+        message = redact(message)
         super().__init__(f"{provider} returned HTTP {status_code}: {message}")
         self.provider = provider
         self.status_code = status_code
