@@ -282,15 +282,27 @@ continuity. See [Provider-specific chat options](#provider-specific-chat-options
 
 ## Streaming
 
-All providers are exposed through the same streaming interface:
+All providers are exposed through the same async streaming interface. To release
+the response promptly when breaking early, use `aclosing`:
 
 ```python
+from contextlib import aclosing
+
 async with bridge:
-    async for chunk in bridge.stream("Summarize this repo in three bullets."):
-        if chunk.done:
-            break
-        print(chunk.delta, end="", flush=True)
+    async with aclosing(bridge.stream("Summarize this repo in three bullets.")) as chunks:
+        async for chunk in chunks:
+            if chunk.done:
+                break
+            print(chunk.delta, end="", flush=True)
 ```
+
+Set `idle_timeout` on `LLMCookieBridge.create` (or a provider constructor) to
+the maximum wait in seconds between response data. If omitted, the
+`LLM_COOKIE_BRIDGE_IDLE_TIMEOUT` environment variable is used, then
+`llm_cookie_bridge.sse.DEFAULT_IDLE_TIMEOUT` (30 seconds). Explicit values take
+precedence over the environment. Values must be positive and finite. This is
+separate from `timeout`, which controls other HTTP operations. The streaming
+API is asynchronous; it does not provide a synchronous generator.
 
 ### Streaming semantics
 
@@ -423,7 +435,8 @@ retrying.
 | `cookies` | Cookie map passed into the underlying `httpx.AsyncClient` |
 | `cookie_header` | Raw cookie header string, parsed and merged into cookies |
 | `headers` | Additional request headers, sanitized against reserved auth-sensitive names |
-| `timeout` | Request timeout in seconds |
+| `timeout` | HTTP request timeout in seconds |
+| `idle_timeout` | Streaming idle timeout in seconds; explicit value overrides the environment and module default |
 | `transport` | Custom `httpx` transport, useful for tests and mocks |
 | `refresh_callback` | Callback invoked on auth recovery paths |
 | `allow_custom_base_url` | Required for cross-host authenticated overrides |

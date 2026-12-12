@@ -29,7 +29,7 @@ class StallingStream(httpx.AsyncByteStream):
 
 def bridge_for(stream, timeout=0.05):
     transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
-    return LLMCookieBridge.create("openrouter", auth_token="test", timeout=timeout, transport=transport)
+    return LLMCookieBridge.create("openrouter", auth_token="test", timeout=timeout, idle_timeout=timeout, transport=transport)
 
 
 @pytest.mark.parametrize("count", [0, 2])
@@ -68,4 +68,62 @@ async def test_transport_timeout_does_not_replay_partial_output():
             async for chunk in bridge.stream("hello"):
                 received.append(chunk.delta)
     assert received == ["one", "two"]
+    assert stream.closes == 1
+
+
+def test_idle_timeout_precedence(monkeypatch):
+    from llm_cookie_bridge.sse import DEFAULT_IDLE_TIMEOUT, IDLE_TIMEOUT_ENV
+
+    monkeypatch.delenv(IDLE_TIMEOUT_ENV, raising=False)
+    assert LLMCookieBridge.create("openrouter").provider.idle_timeout == DEFAULT_IDLE_TIMEOUT
+    monkeypatch.setenv(IDLE_TIMEOUT_ENV, "7.5")
+    assert LLMCookieBridge.create("openrouter").provider.idle_timeout == 7.5
+    assert LLMCookieBridge.create("openrouter", idle_timeout=2).provider.idle_timeout == 2
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_invalid_explicit_idle_timeout(value):
+    with pytest.raises(ValueError, match="idle_timeout"):
+        LLMCookieBridge.create("openrouter", idle_timeout=value)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "bad"])
+def test_invalid_environment_idle_timeout(monkeypatch, value):
+    from llm_cookie_bridge.sse import IDLE_TIMEOUT_ENV
+
+    monkeypatch.setenv(IDLE_TIMEOUT_ENV, value)
+    with pytest.raises(ValueError, match="idle_timeout"):
+        LLMCookieBridge.create("openrouter")
+    assert LLMCookieBridge.create("openrouter", idle_timeout=1).provider.idle_timeout == 1
+
+
+class TimedBytes(httpx.AsyncByteStream):
+    def __init__(self, delays_and_bytes):
+        self.delays_and_bytes = delays_and_bytes
+        self.closes = 0
+
+    async def __aiter__(self):
+        for delay, data in self.delays_and_bytes:
+            await asyncio.sleep(delay)
+            yield data
+
+    async def aclose(self):
+        self.closes += 1
+
+
+async def test_trickle_resets_idle_timeout_before_line_is_complete():
+    data = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+    stream = TimedBytes([(0.005, bytes([b])) for b in data])
+    async with bridge_for(stream, timeout=0.05) as bridge:
+        chunks = [chunk async for chunk in bridge.stream("hello")]
+    assert [chunk.delta for chunk in chunks] == ["ok", ""]
+    assert stream.closes == 1
+
+
+async def test_stall_after_a_byte_exceeds_idle_timeout():
+    stream = TimedBytes([(0, b'd'), (0.15, b'a')])
+    async with bridge_for(stream, timeout=0.03) as bridge:
+        with pytest.raises(BridgeError, match="openrouter.*seconds"):
+            async for _ in bridge.stream("hello"):
+                pass
     assert stream.closes == 1

@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from .base import BaseProvider
 
@@ -219,7 +220,7 @@ class MetaAIProvider(BaseProvider):
             content=payload_data.encode(),
             headers=request_headers,
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if not line:
                     continue
                 try:

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import math
+import os
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -18,24 +21,75 @@ class SSEEvent:
     retry: int | None = None
 
 
-async def iter_lines(response: httpx.Response) -> AsyncIterator[str]:
-    """Read lines with the configured idle timeout, including custom transports."""
+DEFAULT_IDLE_TIMEOUT = 30.0
+IDLE_TIMEOUT_ENV = "LLM_COOKIE_BRIDGE_IDLE_TIMEOUT"
+
+
+def resolve_idle_timeout(value: float | None = None) -> float:
+    """Resolve explicit timeout, environment fallback, then module default."""
+    if value is None:
+        value = os.environ.get(IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT)
     try:
-        timeout = response.request.extensions.get("timeout", {}).get("read", 30.0)
-    except RuntimeError:  # Standalone responses need not have an associated request.
-        timeout = 30.0
+        timeout = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("idle_timeout must be a positive finite number of seconds") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("idle_timeout must be a positive finite number of seconds")
+    return timeout
+
+
+async def iter_bytes(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Read response data with an idle deadline for each decoded byte chunk."""
+    timeout = response.extensions.get("llm_cookie_bridge_idle_timeout")
+    if timeout is None:
+        timeout = resolve_idle_timeout()
     provider = response.extensions.get("llm_cookie_bridge_provider", "provider")
-    lines = response.aiter_lines().__aiter__()
+    chunks = response.aiter_bytes().__aiter__()
     while True:
         started = time.monotonic()
         try:
-            line = await asyncio.wait_for(anext(lines), timeout=timeout)
+            chunk = await asyncio.wait_for(anext(chunks), timeout=timeout)
         except StopAsyncIteration:
             return
         except (TimeoutError, httpx.TimeoutException) as exc:
             elapsed = time.monotonic() - started
             raise BridgeError(f"{provider} stream timed out after {elapsed:.3f} seconds waiting for data") from exc
-        yield line
+        yield chunk
+
+
+async def iter_text(response: httpx.Response) -> AsyncIterator[str]:
+    decoder = codecs.getincrementaldecoder(response.encoding or "utf-8")(errors="replace")
+    async for chunk in iter_bytes(response):
+        text = decoder.decode(chunk)
+        if text:
+            yield text
+    text = decoder.decode(b"", final=True)
+    if text:
+        yield text
+
+
+async def iter_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Read lines while resetting the idle timeout whenever data arrives."""
+    buffer = ""
+    async for text in iter_text(response):
+        buffer += text
+        while True:
+            lf = buffer.find("\n")
+            cr = buffer.find("\r")
+            positions = [pos for pos in (lf, cr) if pos >= 0]
+            if not positions:
+                break
+            pos = min(positions)
+            if buffer[pos] == "\r" and pos == len(buffer) - 1:
+                break
+            line = buffer[:pos]
+            skip = 2 if buffer[pos:pos + 2] == "\r\n" else 1
+            buffer = buffer[pos + skip:]
+            yield line
+    if buffer.endswith("\r"):
+        yield buffer[:-1]
+    elif buffer:
+        yield buffer
 
 
 async def iter_sse(response: httpx.Response) -> AsyncIterator[SSEEvent]:

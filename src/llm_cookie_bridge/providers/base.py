@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..exceptions import AuthenticationError, ProviderResponseError
+from ..sse import resolve_idle_timeout
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
     maybe_await,
@@ -68,6 +69,7 @@ class BaseProvider(ABC):
         cookie_header: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        idle_timeout: float | None = None,
         base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         refresh_callback: RefreshCallback | None = None,
@@ -79,6 +81,7 @@ class BaseProvider(ABC):
             base_url,
             allow_custom_base_url,
         )
+        self.idle_timeout = resolve_idle_timeout(idle_timeout)
         self.refresh_callback = refresh_callback
         self._refresh_lock = asyncio.Lock()
         self._auth_state: dict[str, Any] = {}
@@ -197,8 +200,13 @@ class BaseProvider(ABC):
         retry_on_auth: bool = True,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
+        if "timeout" not in kwargs:
+            timeout = httpx.Timeout(self._client.timeout)
+            timeout.read = self.idle_timeout
+            kwargs["timeout"] = timeout
         async with self._client.stream(method, url, **kwargs) as response:
             response.extensions["llm_cookie_bridge_provider"] = self.provider_name
+            response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
             if retry_on_auth and response.status_code in {401, 403}:
                 await response.aread()
                 await self._recover_auth()
@@ -214,6 +222,7 @@ class BaseProvider(ABC):
                 return
         async with self._client.stream(method, url, **kwargs) as retry_response:
             retry_response.extensions["llm_cookie_bridge_provider"] = self.provider_name
+            retry_response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
             if retry_response.status_code >= 400:
                 body = await retry_response.aread()
                 raise ProviderResponseError(
