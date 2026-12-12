@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import hashlib
 import re
 from collections.abc import AsyncIterator
@@ -174,11 +176,11 @@ class PoeProvider(BaseProvider):
         edge_data = data.get("messageEdgeCreate") or {}
         status = edge_data.get("status", "")
         if status == "reached_limit":
-            raise AuthenticationError(f"Poe daily limit reached for bot '{bot}'.")
+            raise AuthenticationError(f"Poe daily limit reached for bot {redact(bot)}.")
         if status not in ("success", ""):
             status_msg = edge_data.get("statusMessage", "")
             raise AuthenticationError(
-                f"Poe SendMessageMutation failed (status={status!r}): {status_msg}"
+                f"Poe SendMessageMutation failed: {redact(str((status, status_msg)))}"
             )
 
         # Extract chat metadata for context
@@ -246,7 +248,7 @@ class PoeProvider(BaseProvider):
                     return
 
                 if state and state.startswith("error"):
-                    raise AuthenticationError(f"Poe message error: {state}")
+                    raise AuthenticationError(f"Poe message error: {redact(state)}")
                 break  # Only process latest bot message per poll
 
             import asyncio

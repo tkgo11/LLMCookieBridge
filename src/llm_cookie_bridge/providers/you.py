@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -141,7 +143,7 @@ class YouProvider(BaseProvider):
                             raw=payload,
                         )
                     elif event == "error":
-                        raise AuthenticationError(f"You.com error: {raw_data}")
+                        raise AuthenticationError(f"You.com error: {redact(raw_data)}")
 
         yield ChatChunk(
             provider=self.provider_name,

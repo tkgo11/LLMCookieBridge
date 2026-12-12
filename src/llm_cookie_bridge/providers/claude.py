@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -78,7 +80,7 @@ class ClaudeProvider(BaseProvider):
                     error = item["error"]
                     if isinstance(error, dict) and error.get("resets_at"):
                         raise RateLimitError("Claude message rate limited")
-                    raise AuthenticationError(f"Claude returned an error: {error}")
+                    raise AuthenticationError(f"Claude returned an error: {redact(str(error))}")
                 completion = item.get("completion")
                 if completion is None:
                     continue

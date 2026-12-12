@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 import re
 import uuid
@@ -230,7 +232,7 @@ class MetaAIProvider(BaseProvider):
                 errors = obj.get("errors")
                 if errors:
                     msgs = [e.get("message", "") for e in errors if isinstance(e, dict)]
-                    raise AuthenticationError(f"Meta AI error: {'; '.join(msgs)}")
+                    raise AuthenticationError(f"Meta AI error: {redact('; '.join(msgs))}")
 
                 bot_msg = (
                     (obj.get("data") or {})

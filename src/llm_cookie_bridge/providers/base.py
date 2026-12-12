@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .._http import SafeAsyncClient
 from ..exceptions import AuthenticationError, ProviderResponseError
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
@@ -86,7 +87,7 @@ class BaseProvider(ABC):
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
         merged_headers = _sanitize_headers(headers)
-        self._client = httpx.AsyncClient(
+        self._client = SafeAsyncClient(
             base_url=self.base_url,
             headers=merged_headers,
             cookies=merged_cookies,
