@@ -7,10 +7,10 @@ from typing import Any
 from ..exceptions import AuthenticationError
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
-from .base import BaseProvider
+from .base import VerifiedProvider
 
 
-class HuggingFaceProvider(BaseProvider):
+class HuggingFaceProvider(VerifiedProvider):
     """HuggingFace Chat web provider.
 
     Authentication: Pass the ``hf-chat`` session cookie extracted from a logged-in
@@ -38,23 +38,18 @@ class HuggingFaceProvider(BaseProvider):
     # A reasonable default – users can override via the ``model`` kwarg.
     DEFAULT_MODEL = "meta-llama/Meta-Llama-3.1-70B-Instruct"
 
-    async def refresh(self, force: bool = False) -> None:
+    async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("model_id") and not force:
             return
         # Prime the session so cookies are accepted, and discover the default
         # active model.
-        response = await self.client.get("/chat")
-        if response.status_code >= 400:
-            raise AuthenticationError("HuggingFace Chat session bootstrap failed")
+        await self._verify_get("/chat", auth_message="HuggingFace Chat session bootstrap failed")
         # Fetch available models to confirm auth and get a valid model id.
-        models_resp = await self.client.get(
+        models_resp = await self._verify_get(
             "/chat/api/v2/models",
+            auth_message="HuggingFace Chat model list fetch failed – are cookies valid?",
             headers={"referer": f"{self.base_url}/chat"},
         )
-        if models_resp.status_code >= 400:
-            raise AuthenticationError(
-                "HuggingFace Chat model list fetch failed – are cookies valid?"
-            )
         try:
             models_data = models_resp.json()
             first_model = None
