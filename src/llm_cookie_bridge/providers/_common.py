@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -10,8 +11,9 @@ import httpx
 async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
     """Yield parsed JSON objects from a ``data:``-style SSE response.
 
-    Terminates early on the conventional ``data: [DONE]`` sentinel and skips
-    non-JSON payload lines.
+    Terminates early on the conventional ``data: [DONE]`` sentinel.
+    Invalid JSON emits a warning and is skipped; provider error objects are
+    yielded unchanged for the caller to handle.
     """
     async for line in response.aiter_lines():
         if not line:
@@ -25,8 +27,8 @@ async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
             return
         try:
             yield json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            warnings.warn(f"Invalid JSON in SSE data: {exc}", RuntimeWarning, stacklevel=2)
 
 
 async def iter_jsonl(response: httpx.Response) -> AsyncIterator[Any]:
