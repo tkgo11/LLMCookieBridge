@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Any, ClassVar
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from .base import BaseProvider
 
@@ -109,7 +110,7 @@ class YouProvider(BaseProvider):
             },
         ) as response:
             event = ""
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if line.startswith("event: "):
                     event = line[7:].strip()
                 elif line.startswith("data: "):

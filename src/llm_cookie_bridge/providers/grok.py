@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json, random_uuid
 from .base import BaseProvider
@@ -113,7 +114,7 @@ class GrokProvider(BaseProvider):
                 "referer": f"{self.base_url}/",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if not line:
                     continue
                 try:

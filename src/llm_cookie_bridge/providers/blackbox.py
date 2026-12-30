@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json
 from .base import BaseProvider
@@ -97,7 +98,7 @@ class BlackboxProvider(BaseProvider):
                 "accept": "text/event-stream",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if not line:
                     continue
                 if line == "data: [DONE]":

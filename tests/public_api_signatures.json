@@ -209,6 +209,11 @@
       "30.0"
     ],
     [
+      "idle_timeout",
+      "KEYWORD_ONLY",
+      "None"
+    ],
+    [
       "transport",
       "KEYWORD_ONLY",
       "None"

@@ -17,6 +17,7 @@ import httpx
 
 from .._limits import DEFAULT_MAX_RESPONSE_BYTES, MAX_ERROR_SNIPPET_BYTES
 from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
+from ..sse import resolve_idle_timeout
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
     maybe_await,
@@ -113,6 +114,7 @@ class BaseProvider(ABC):
         cookie_header: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        idle_timeout: float | None = None,
         base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         refresh_callback: RefreshCallback | None = None,
@@ -144,6 +146,7 @@ class BaseProvider(ABC):
             base_url,
             allow_custom_base_url,
         )
+        self.idle_timeout = resolve_idle_timeout(idle_timeout)
         self.refresh_callback = refresh_callback
         self._refresh_lock = asyncio.Lock()
         self._auth_state: dict[str, Any] = {}
@@ -311,6 +314,10 @@ class BaseProvider(ABC):
         stream: bool,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
+        if stream and "timeout" not in kwargs:
+            timeout = httpx.Timeout(self._client.timeout)
+            timeout.read = self.idle_timeout
+            kwargs["timeout"] = timeout
         retries_left = self._retry_max_attempts - 1
         backoff = min(self._retry_base_delay, self._retry_max_delay)
         replayable = (
@@ -322,6 +329,8 @@ class BaseProvider(ABC):
         for _ in range(self._retry_max_attempts + int(retry_on_auth)):
             delay = None
             async with self._client.stream(method, url, **kwargs) as response:
+                response.extensions["llm_cookie_bridge_provider"] = self.provider_name
+                response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
                 status = response.status_code
                 if status < 400:
                     yield response
