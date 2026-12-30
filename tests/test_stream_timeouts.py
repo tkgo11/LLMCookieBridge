@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import time
 from contextlib import aclosing
@@ -116,6 +117,24 @@ async def test_trickle_resets_idle_timeout_before_line_is_complete():
     stream = TimedBytes([(0.005, bytes([b])) for b in data])
     async with bridge_for(stream, timeout=0.05) as bridge:
         chunks = [chunk async for chunk in bridge.stream("hello")]
+    assert [chunk.delta for chunk in chunks] == ["ok", ""]
+    assert stream.closes == 1
+
+
+async def test_compressed_trickle_resets_timeout_before_decoding_lines():
+    data = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+    compressed = gzip.compress(data, mtime=0)
+    # The gzip header alone requires multiple reads before any decoded output.
+    stream = TimedBytes([(0.005, bytes([byte])) for byte in compressed])
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=stream)
+    )
+    started = time.monotonic()
+    async with LLMCookieBridge.create(
+        "openrouter", auth_token="test", idle_timeout=0.05, transport=transport
+    ) as bridge:
+        chunks = [chunk async for chunk in bridge.stream("hello")]
+    assert time.monotonic() - started > 0.05
     assert [chunk.delta for chunk in chunks] == ["ok", ""]
     assert stream.closes == 1
 

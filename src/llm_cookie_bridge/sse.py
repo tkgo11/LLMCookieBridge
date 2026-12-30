@@ -38,23 +38,49 @@ def resolve_idle_timeout(value: float | None = None) -> float:
     return timeout
 
 
+class _IdleTimeoutStream(httpx.AsyncByteStream):
+    """Apply the deadline to raw transport reads, before HTTPX decodes them."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, timeout: float, provider: str):
+        self.stream = stream
+        self.timeout = timeout
+        self.provider = provider
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunks = self.stream.__aiter__()
+        started = time.monotonic()
+        while True:
+            try:
+                remaining = max(0.0, self.timeout - (time.monotonic() - started))
+                chunk = await asyncio.wait_for(anext(chunks), timeout=remaining)
+            except StopAsyncIteration:
+                return
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                elapsed = time.monotonic() - started
+                raise BridgeError(
+                    f"{self.provider} stream timed out after {elapsed:.3f} seconds waiting for data"
+                ) from exc
+            if chunk:
+                yield chunk
+                started = time.monotonic()
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
 async def iter_bytes(response: httpx.Response) -> AsyncIterator[bytes]:
-    """Read response data with an idle deadline for each decoded byte chunk."""
+    """Read decoded bytes with the idle deadline applied to raw reads."""
     timeout = response.extensions.get("llm_cookie_bridge_idle_timeout")
     if timeout is None:
         timeout = resolve_idle_timeout()
     provider = response.extensions.get("llm_cookie_bridge_provider", "provider")
-    chunks = response.aiter_bytes().__aiter__()
-    while True:
-        started = time.monotonic()
-        try:
-            chunk = await asyncio.wait_for(anext(chunks), timeout=timeout)
-        except StopAsyncIteration:
-            return
-        except (TimeoutError, httpx.TimeoutException) as exc:
-            elapsed = time.monotonic() - started
-            raise BridgeError(f"{provider} stream timed out after {elapsed:.3f} seconds waiting for data") from exc
-        yield chunk
+    original_stream = response.stream
+    response.stream = _IdleTimeoutStream(original_stream, timeout, provider)
+    try:
+        async for chunk in response.aiter_bytes():
+            yield chunk
+    finally:
+        response.stream = original_stream
 
 
 async def iter_text(response: httpx.Response) -> AsyncIterator[str]:
