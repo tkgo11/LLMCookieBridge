@@ -6,6 +6,35 @@ from typing import Any
 
 import httpx
 
+from .._limits import MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
+from ..exceptions import ParseError
+
+
+async def _bounded_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """Split decoded response bytes without buffering an unbounded line."""
+    line = bytearray()
+    total = 0
+    pending_cr = False
+    async for chunk in response.aiter_bytes():
+        for byte in chunk:
+            total += 1
+            if total > MAX_STREAM_BYTES:
+                raise ParseError("Provider stream exceeds byte limit")
+            if pending_cr:
+                pending_cr = False
+                if byte == 10:
+                    continue
+            if byte in (10, 13):
+                yield line.decode(response.encoding or "utf-8", errors="replace")
+                line.clear()
+                pending_cr = byte == 13
+            else:
+                line.append(byte)
+                if len(line) > MAX_SSE_LINE_BYTES:
+                    raise ParseError("Provider stream line exceeds byte limit")
+    if line:
+        yield line.decode(response.encoding or "utf-8", errors="replace")
+
 
 async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
     """Yield parsed JSON objects from a ``data:``-style SSE response.
@@ -13,7 +42,7 @@ async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
     Terminates early on the conventional ``data: [DONE]`` sentinel and skips
     non-JSON payload lines.
     """
-    async for line in response.aiter_lines():
+    async for line in _bounded_lines(response):
         if not line:
             continue
         if not line.startswith("data:"):
@@ -31,7 +60,7 @@ async def iter_sse_json(response: httpx.Response) -> AsyncIterator[Any]:
 
 async def iter_jsonl(response: httpx.Response) -> AsyncIterator[Any]:
     """Yield parsed JSON objects from a newline-delimited JSON response."""
-    async for line in response.aiter_lines():
+    async for line in _bounded_lines(response):
         line = line.strip()
         if not line:
             continue

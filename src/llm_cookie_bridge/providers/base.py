@@ -9,7 +9,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..exceptions import AuthenticationError, ProviderResponseError
+from .._limits import DEFAULT_MAX_RESPONSE_BYTES, MAX_ERROR_SNIPPET_BYTES
+from ..exceptions import AuthenticationError, ParseError, ProviderResponseError
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
     maybe_await,
@@ -55,6 +56,21 @@ def _sanitize_headers(headers: dict[str, str] | None) -> dict[str, str]:
             raise ValueError(f"Custom header '{key}' is reserved and cannot be overridden")
         sanitized[lower] = value
     return sanitized
+
+
+async def _read_bounded(response: httpx.Response, limit: int, *, truncate: bool) -> bytes:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        remaining = limit - len(body)
+        if len(chunk) > remaining:
+            if not truncate:
+                raise ParseError("Provider response exceeds byte limit")
+            body.extend(chunk[:remaining])
+            break
+        body.extend(chunk)
+        if truncate and len(body) == limit:
+            break
+    return bytes(body)
 
 
 class BaseProvider(ABC):
@@ -179,14 +195,27 @@ class BaseProvider(ABC):
         retry_on_auth: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
-        response = await self._client.request(method, url, **kwargs)
+        async def send() -> httpx.Response:
+            request_kwargs = kwargs.copy()
+            send_kwargs = {key: request_kwargs.pop(key) for key in ("auth", "follow_redirects") if key in request_kwargs}
+            request = self._client.build_request(method, url, **request_kwargs)
+            return await self._client.send(request, stream=True, **send_kwargs)
+
+        response = await send()
         if retry_on_auth and response.status_code in {401, 403}:
             await response.aclose()
             await self._recover_auth()
-            response = await self._client.request(method, url, **kwargs)
-        if response.status_code >= 400:
-            raise ProviderResponseError(self.provider_name, response.status_code, response.text[:500])
-        return response
+            response = await send()
+        try:
+            if response.status_code >= 400:
+                body = await _read_bounded(response, MAX_ERROR_SNIPPET_BYTES, truncate=True)
+                message = body.decode(response.encoding or "utf-8", errors="replace")[:500]
+                raise ProviderResponseError(self.provider_name, response.status_code, message)
+            # Preserve httpx's normal buffered Response interface for callers.
+            response._content = await _read_bounded(response, DEFAULT_MAX_RESPONSE_BYTES, truncate=False)
+            return response
+        finally:
+            await response.aclose()
 
     @asynccontextmanager
     async def stream_request(
@@ -199,11 +228,11 @@ class BaseProvider(ABC):
     ) -> AsyncIterator[httpx.Response]:
         async with self._client.stream(method, url, **kwargs) as response:
             if retry_on_auth and response.status_code in {401, 403}:
-                await response.aread()
+                await response.aclose()
                 await self._recover_auth()
             else:
                 if response.status_code >= 400:
-                    body = await response.aread()
+                    body = await _read_bounded(response, MAX_ERROR_SNIPPET_BYTES, truncate=True)
                     raise ProviderResponseError(
                         self.provider_name,
                         response.status_code,
@@ -213,7 +242,7 @@ class BaseProvider(ABC):
                 return
         async with self._client.stream(method, url, **kwargs) as retry_response:
             if retry_response.status_code >= 400:
-                body = await retry_response.aread()
+                body = await _read_bounded(retry_response, MAX_ERROR_SNIPPET_BYTES, truncate=True)
                 raise ProviderResponseError(
                     self.provider_name,
                     retry_response.status_code,
