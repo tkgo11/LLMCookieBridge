@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from random import uniform
 from typing import Any, Self
 from urllib.parse import urlparse
 
 import httpx
 
-from ..exceptions import AuthenticationError, ProviderResponseError
+from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
 from ..sse import resolve_idle_timeout
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
@@ -17,6 +23,13 @@ from ..utils import (
     merge_cookies,
     normalize_refresh_result,
     parse_cookie_header,
+)
+from ..verification import (
+    VerificationError,
+    VerificationFailure,
+    Verifier,
+    classify_request_error,
+    classify_status,
 )
 
 RefreshCallback = Callable[[str], Awaitable[dict[str, str] | None] | dict[str, str] | None]
@@ -26,6 +39,20 @@ DEFAULT_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 RESERVED_HEADERS = {"authorization", "cookie", "host", "origin", "referer"}
+_RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _retry_after_seconds(value: str) -> float | None:
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def _validated_base_url(
@@ -39,7 +66,9 @@ def _validated_base_url(
         return base_url
     expected = urlparse(default_base_url)
     candidate = urlparse(base_url)
-    if candidate.scheme != "https" or candidate.hostname != expected.hostname:
+    candidate_host = (candidate.hostname or "").removesuffix(".")
+    expected_host = (expected.hostname or "").removesuffix(".")
+    if candidate.scheme != "https" or candidate_host != expected_host:
         raise ValueError(
             f"Refusing custom base_url for authenticated provider; expected https://{expected.hostname}"
         )
@@ -75,7 +104,27 @@ class BaseProvider(ABC):
         refresh_callback: RefreshCallback | None = None,
         allow_custom_base_url: bool = False,
         follow_redirects: bool = False,
+        verification_clock: Callable[[], float] = time.time,
+        verification_sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        verification_jitter: Callable[[], float] = random.random,
+        retry_max_attempts: int = 3,
+        retry_base_delay: float = 0.5,
+        retry_max_delay: float = 10.0,
+        retry_jitter: float = 0.25,
     ) -> None:
+        if type(retry_max_attempts) is not int or retry_max_attempts < 1:
+            raise ValueError("retry_max_attempts must be a positive integer")
+        for name, delay in (
+            ("retry_base_delay", retry_base_delay),
+            ("retry_max_delay", retry_max_delay),
+            ("retry_jitter", retry_jitter),
+        ):
+            if not isfinite(delay) or delay < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        self._retry_max_attempts = retry_max_attempts
+        self._retry_base_delay = retry_base_delay
+        self._retry_max_delay = retry_max_delay
+        self._retry_jitter = retry_jitter
         self.base_url = _validated_base_url(
             self.default_base_url,
             base_url,
@@ -96,6 +145,13 @@ class BaseProvider(ABC):
             timeout=timeout,
             follow_redirects=follow_redirects,
             transport=transport,
+        )
+        self._verifier = Verifier(
+            self._client,
+            timeout=timeout,
+            clock=verification_clock,
+            sleeper=verification_sleeper,
+            jitter=verification_jitter,
         )
 
     @property
@@ -143,6 +199,35 @@ class BaseProvider(ABC):
     async def refresh(self, force: bool = False) -> None:
         raise NotImplementedError
 
+    async def verify(self, force: bool = False) -> None:
+        """Verify using the adapter's existing refresh capabilities."""
+        status = None
+        try:
+            await self.refresh(force=force)
+            return
+        except AuthenticationError as exc:
+            failure = VerificationFailure.EXPIRED_COOKIE
+            cause: Exception = exc
+        except RateLimitError as exc:
+            failure = VerificationFailure.RATE_LIMITED
+            cause = exc
+        except ProviderResponseError as exc:
+            status = exc.status_code
+            failure = classify_status(status) or VerificationFailure.UNEXPECTED_RESPONSE
+            cause = exc
+        except httpx.RequestError as exc:
+            failure = classify_request_error(exc)
+            cause = exc
+        except (ParseError, ValueError) as exc:
+            failure = VerificationFailure.UNEXPECTED_RESPONSE
+            cause = exc
+        raise VerificationError(
+            self.provider_name,
+            failure,
+            f"{self.provider_name} verification failed",
+            status_code=status,
+        ) from cause
+
     @abstractmethod
     def stream_chat(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
         raise NotImplementedError
@@ -182,52 +267,106 @@ class BaseProvider(ABC):
         retry_on_auth: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
-        response = await self._client.request(method, url, **kwargs)
-        if retry_on_auth and response.status_code in {401, 403}:
-            await response.aclose()
-            await self._recover_auth()
-            response = await self._client.request(method, url, **kwargs)
-        if response.status_code >= 400:
-            raise ProviderResponseError(self.provider_name, response.status_code, response.text[:500])
-        return response
+        async with self._request_with_retries(
+            method, url, retry_on_auth=retry_on_auth, stream=False, **kwargs
+        ) as response:
+            await response.aread()
+            return response
 
-    @asynccontextmanager
-    async def stream_request(
+    def stream_request(
         self,
         method: str,
         url: str,
         *,
         retry_on_auth: bool = True,
         **kwargs: Any,
+    ) -> AbstractAsyncContextManager[httpx.Response]:
+        return self._request_with_retries(
+            method, url, retry_on_auth=retry_on_auth, stream=True, **kwargs
+        )
+
+    @asynccontextmanager
+    async def _request_with_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        retry_on_auth: bool,
+        stream: bool,
+        **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
         if "timeout" not in kwargs:
             timeout = httpx.Timeout(self._client.timeout)
             timeout.read = self.idle_timeout
             kwargs["timeout"] = timeout
-        async with self._client.stream(method, url, **kwargs) as response:
-            response.extensions["llm_cookie_bridge_provider"] = self.provider_name
-            response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
-            if retry_on_auth and response.status_code in {401, 403}:
-                await response.aread()
+        retries_left = self._retry_max_attempts - 1
+        backoff = min(self._retry_base_delay, self._retry_max_delay)
+        replayable = (
+            isinstance(kwargs.get("content"), (str, bytes, type(None)))
+            and isinstance(kwargs.get("data"), (Mapping, str, bytes, type(None)))
+            and not kwargs.get("files")
+        )
+        # Allow one extra send for authentication recovery without spending a retry.
+        for _ in range(self._retry_max_attempts + int(retry_on_auth)):
+            delay = None
+            async with self._client.stream(method, url, **kwargs) as response:
+                response.extensions["llm_cookie_bridge_provider"] = self.provider_name
+                response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
+                status = response.status_code
+                if status < 400:
+                    yield response
+                    return
+
+                recover_auth = retry_on_auth and status in {401, 403}
+                if recover_auth:
+                    await response.aread()
+                elif replayable and retries_left and status in _RETRYABLE_STATUSES:
+                    delay = _retry_after_seconds(response.headers.get("Retry-After", ""))
+                    if delay is None:
+                        jitter = min(self._retry_jitter, self._retry_max_delay - backoff)
+                        delay = min(self._retry_max_delay, backoff + uniform(0.0, jitter))
+
+                if not recover_auth and (delay is None or delay > self._retry_max_delay):
+                    await response.aread()
+                    raise ProviderResponseError(self.provider_name, status, response.text[:500])
+
+            if delay is None:
+                retry_on_auth = False
                 await self._recover_auth()
             else:
-                if response.status_code >= 400:
-                    body = await response.aread()
-                    raise ProviderResponseError(
-                        self.provider_name,
-                        response.status_code,
-                        body.decode(errors="ignore")[:500],
-                    )
-                yield response
-                return
-        async with self._client.stream(method, url, **kwargs) as retry_response:
-            retry_response.extensions["llm_cookie_bridge_provider"] = self.provider_name
-            retry_response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
-            if retry_response.status_code >= 400:
-                body = await retry_response.aread()
-                raise ProviderResponseError(
-                    self.provider_name,
-                    retry_response.status_code,
-                    body.decode(errors="ignore")[:500],
-                )
-            yield retry_response
+                retries_left -= 1
+                backoff = min(self._retry_max_delay, backoff * 2)
+                await asyncio.sleep(delay)
+
+
+class VerifiedProvider(BaseProvider):
+    """Adapter with a read-only verification probe and a compatible refresh API."""
+
+    @abstractmethod
+    async def verify(self, force: bool = False) -> None:
+        raise NotImplementedError
+
+    async def refresh(self, force: bool = False) -> None:
+        try:
+            await self.verify(force=force)
+        except VerificationError as exc:
+            # Preserve the errors exposed by refresh and its auth callback.
+            if exc.__cause__ is not None:
+                raise exc.__cause__ from None
+            raise
+
+    async def _verify_get(
+        self,
+        path: str,
+        *,
+        auth_message: str,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        try:
+            return await self._verifier.get(
+                self.provider_name, path, headers=headers, accept_redirect=True
+            )
+        except VerificationError as exc:
+            if exc.status_code is not None and exc.status_code >= 400:
+                raise exc from AuthenticationError(auth_message)
+            raise
