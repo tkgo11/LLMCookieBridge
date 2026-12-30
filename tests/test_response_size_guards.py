@@ -1,3 +1,4 @@
+from llm_cookie_bridge.redaction import redact
 import httpx
 import pytest
 
@@ -78,7 +79,7 @@ async def test_error_body_bounded_and_closed(streaming, retry):
                     pass
             else:
                 await provider.request('GET', '/')
-    assert error.value.message == 'a' * 500
+    assert error.value.message == redact('a' * 500)
     assert body.closed and body.read_count == 1
     assert calls == (2 if retry else 1)
 

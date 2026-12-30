@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from llm_cookie_bridge.redaction import redact
+
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -74,7 +76,7 @@ async def test_error_statuses_and_retry_limit(streaming: bool, status: int) -> N
         error = caught.value
         assert error.provider == "test-provider"
         assert error.status_code == status
-        assert error.message == body.decode()[:500]
+        assert error.message == redact(body.decode()[:500])
         assert str(error) == f"test-provider returned HTTP {status}: {error.message}"
         assert "SECRET-AFTER-CAP" not in str(error)
         assert provider.recoveries == (1 if status in (401, 403) else 0)
@@ -162,7 +164,7 @@ async def test_error_body_decoding(
     async with TestProvider(transport=httpx.MockTransport(handler)) as provider:
         with pytest.raises(ProviderResponseError) as caught:
             await perform(provider, streaming)
-        assert caught.value.message == expected
+        assert caught.value.message == redact(expected)
 
 
 @pytest.mark.parametrize("status", [200, 201, 204])

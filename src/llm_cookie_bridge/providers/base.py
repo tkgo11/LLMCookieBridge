@@ -14,6 +14,7 @@ from typing import Any, Self
 
 import httpx
 
+from .._http import SafeAsyncClient
 from .._limits import DEFAULT_MAX_RESPONSE_BYTES, MAX_ERROR_SNIPPET_BYTES
 from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
 from ..sse import resolve_idle_timeout
@@ -180,7 +181,7 @@ class BaseProvider(ABC):
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
         merged_headers = _sanitize_headers(headers)
-        self._client = httpx.AsyncClient(
+        self._client = SafeAsyncClient(
             base_url=self.base_url,
             headers=merged_headers,
             cookies=merged_cookies,
@@ -393,13 +394,16 @@ class VerifiedProvider(BaseProvider):
         raise NotImplementedError
 
     async def refresh(self, force: bool = False) -> None:
+        cause = None
         try:
             await self.verify(force=force)
+            return
         except VerificationError as exc:
             # Preserve the errors exposed by refresh and its auth callback.
-            if exc.__cause__ is not None:
-                raise exc.__cause__ from None
-            raise
+            if exc.__cause__ is None:
+                raise
+            cause = exc.__cause__
+        raise cause from None
 
     async def _verify_get(
         self,
