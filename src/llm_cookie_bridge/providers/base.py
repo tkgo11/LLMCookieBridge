@@ -13,12 +13,13 @@ from email.utils import parsedate_to_datetime
 from math import isfinite
 from random import uniform
 from typing import Any, Self
-from urllib.parse import urlparse
 
 import httpx
 
+from .._http import SafeAsyncClient
 from .._limits import DEFAULT_MAX_RESPONSE_BYTES, MAX_ERROR_SNIPPET_BYTES
 from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
+from ..sse import resolve_idle_timeout
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
     maybe_await,
@@ -66,14 +67,41 @@ def _validated_base_url(
         return default_base_url
     if allow_custom_base_url:
         return base_url
-    expected = urlparse(default_base_url)
-    candidate = urlparse(base_url)
-    candidate_host = (candidate.hostname or "").removesuffix(".")
-    expected_host = (expected.hostname or "").removesuffix(".")
-    if candidate.scheme != "https" or candidate_host != expected_host:
-        raise ValueError(
-            f"Refusing custom base_url for authenticated provider; expected https://{expected.hostname}"
-        )
+    # urlsplit removes some control characters before parsing, so reject them first.
+    from urllib.parse import urlsplit
+
+    message = "Refusing custom base_url for authenticated provider: invalid or unexpected origin or path"
+    if any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 or char == "\\" for char in base_url):
+        raise ValueError(message)
+    try:
+        expected = urlsplit(default_base_url)
+        candidate = urlsplit(base_url)
+        hostname = candidate.hostname
+        port = candidate.port
+        # Reject encoded hostnames and ambiguous authority spellings, including empty ports.
+        authority = candidate.netloc
+        host_part = authority.rsplit(":", 1)[0] if port is not None else authority
+        if hostname and ":" in hostname:
+            host_part = host_part.removeprefix("[").removesuffix("]")
+        if (
+            not expected.hostname
+            or candidate.scheme != "https"
+            or not hostname
+            or hostname.endswith(".")
+            or "%" in hostname
+            or hostname.lower() != expected.hostname.lower()
+            or candidate.username is not None
+            or candidate.password is not None
+            or port not in (None, 443)
+            or host_part.lower() != hostname.lower()
+            or "?" in base_url
+            or "#" in base_url
+            or ";" in candidate.path
+            or candidate.path not in ("", expected.path, "/" if not expected.path else expected.path)
+        ):
+            raise ValueError(message)
+    except ValueError as exc:
+        raise ValueError(message) from exc
     return base_url
 
 
@@ -122,6 +150,7 @@ class BaseProvider(ABC):
         cookie_header: str | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        idle_timeout: float | None = None,
         base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         refresh_callback: RefreshCallback | None = None,
@@ -153,6 +182,7 @@ class BaseProvider(ABC):
             base_url,
             allow_custom_base_url,
         )
+        self.idle_timeout = resolve_idle_timeout(idle_timeout)
         self.refresh_callback = refresh_callback
         self._refresh_task: asyncio.Task[None] | None = None
         self._refresh_mode = _RefreshMode.IF_NEEDED
@@ -163,7 +193,7 @@ class BaseProvider(ABC):
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
         merged_headers = _sanitize_headers(headers)
-        self._client = httpx.AsyncClient(
+        self._client = SafeAsyncClient(
             base_url=self.base_url,
             headers=merged_headers,
             cookies=merged_cookies,
@@ -401,6 +431,10 @@ class BaseProvider(ABC):
         stream: bool,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
+        if stream and "timeout" not in kwargs:
+            timeout = httpx.Timeout(self._client.timeout)
+            timeout.read = self.idle_timeout
+            kwargs["timeout"] = timeout
         retries_left = self._retry_max_attempts - 1
         backoff = min(self._retry_base_delay, self._retry_max_delay)
         replayable = (
@@ -412,6 +446,8 @@ class BaseProvider(ABC):
         for _ in range(self._retry_max_attempts + int(retry_on_auth)):
             delay = None
             async with self._client.stream(method, url, **kwargs) as response:
+                response.extensions["llm_cookie_bridge_provider"] = self.provider_name
+                response.extensions["llm_cookie_bridge_idle_timeout"] = self.idle_timeout
                 status = response.status_code
                 if status < 400:
                     yield response
@@ -448,13 +484,16 @@ class VerifiedProvider(BaseProvider):
         raise NotImplementedError
 
     async def refresh(self, force: bool = False) -> None:
+        cause = None
         try:
             await self.verify(force=force)
+            return
         except VerificationError as exc:
             # Preserve the errors exposed by refresh and its auth callback.
-            if exc.__cause__ is not None:
-                raise exc.__cause__ from None
-            raise
+            if exc.__cause__ is None:
+                raise
+            cause = exc.__cause__
+        raise cause from None
 
     async def _verify_get(
         self,

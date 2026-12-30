@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json
 from .base import BaseProvider
@@ -61,8 +64,8 @@ class PiProvider(BaseProvider):
         try:
             data = response.json()
             sid = data["conversations"][0]["sid"]
-        except (KeyError, IndexError, ValueError) as exc:
-            raise AuthenticationError(f"Pi.ai session bootstrap failed: {exc}") from exc
+        except (KeyError, IndexError, ValueError):
+            raise AuthenticationError("Pi.ai session bootstrap failed") from None
         self._auth_state["conversation_id"] = sid
 
     async def _start_conversation(self) -> str:
@@ -82,8 +85,8 @@ class PiProvider(BaseProvider):
         data = response.json()
         try:
             return data["conversations"][0]["sid"]
-        except (KeyError, IndexError) as exc:
-            raise AuthenticationError(f"Pi.ai conversation start failed: {data}") from exc
+        except (KeyError, IndexError):
+            raise AuthenticationError(f"Pi.ai conversation start failed: {redact(str(data))}") from None
 
     async def stream_chat(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
         await self.ensure_authenticated()
@@ -112,7 +115,7 @@ class PiProvider(BaseProvider):
                 "referer": f"{self.base_url}/talk",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if line.startswith("data: "):
                     raw = line[6:]
                     try:

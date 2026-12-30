@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..redaction import redact
+
 import json
 import re
 import uuid
@@ -8,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from .base import BaseProvider
 
@@ -219,7 +222,7 @@ class MetaAIProvider(BaseProvider):
             content=payload_data.encode(),
             headers=request_headers,
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if not line:
                     continue
                 try:
@@ -230,7 +233,7 @@ class MetaAIProvider(BaseProvider):
                 errors = obj.get("errors")
                 if errors:
                     msgs = [e.get("message", "") for e in errors if isinstance(e, dict)]
-                    raise AuthenticationError(f"Meta AI error: {'; '.join(msgs)}")
+                    raise AuthenticationError(f"Meta AI error: {redact('; '.join(msgs))}")
 
                 bot_msg = (
                     (obj.get("data") or {})
