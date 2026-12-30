@@ -127,3 +127,24 @@ async def test_stall_after_a_byte_exceeds_idle_timeout():
             async for _ in bridge.stream("hello"):
                 pass
     assert stream.closes == 1
+
+
+async def test_idle_timeout_only_overrides_streaming_read_timeout():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    async with LLMCookieBridge.create(
+        "openrouter",
+        auth_token="test",
+        timeout=12.0,
+        idle_timeout=1.5,
+        transport=httpx.MockTransport(handler),
+    ) as bridge:
+        await bridge.provider.request("GET", "/anything")
+        async with bridge.provider.stream_request("GET", "/anything") as response:
+            await response.aread()
+
+    assert [request.extensions["timeout"]["read"] for request in seen] == [12.0, 1.5]

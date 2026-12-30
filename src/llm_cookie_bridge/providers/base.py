@@ -295,7 +295,7 @@ class BaseProvider(ABC):
         stream: bool,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
-        if "timeout" not in kwargs:
+        if stream and "timeout" not in kwargs:
             timeout = httpx.Timeout(self._client.timeout)
             timeout.read = self.idle_timeout
             kwargs["timeout"] = timeout
