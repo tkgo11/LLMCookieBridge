@@ -128,6 +128,8 @@ pip install llm-cookie-bridge
 
 ## Quick start
 
+Set `CHATGPT_SESSION_TOKEN` in your environment, then run:
+
 ```python
 import asyncio
 import os
@@ -161,10 +163,10 @@ asyncio.run(main())
 class ChatResponse:
     provider: str
     text: str
-    conversation_id: str | None
-    message_id: str | None
-    raw_events: list[Any]
-    metadata: dict[str, Any]
+    conversation_id: str | None = None
+    message_id: str | None = None
+    raw_events: list[Any] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 ```
 
 `stream()` yields `ChatChunk` objects:
@@ -209,6 +211,14 @@ LLMCookieBridge.create("openrouter", auth_token=os.environ["OPENROUTER_API_KEY"]
 # 4. Anonymous — no auth required
 LLMCookieBridge.create("duckai")
 ```
+
+`cookie_header` accepts a request `Cookie` header, not a `Set-Cookie` response.
+Whitespace around names and values is trimmed, quoted values retain their quotes, and
+the last occurrence of a duplicate name wins. Malformed headers, control
+characters, non-ASCII characters, and recognizable Set-Cookie attributes after a cookie raise
+`ParseError` without including the header. Attribute names in that position
+are therefore reserved even if intended as ordinary cookie names. Cookie
+headers contain no domain information; copy them only from the intended host.
 
 | `create()` name | Product | Auth | How to get credentials |
 | --- | --- | --- | --- |
@@ -365,11 +375,17 @@ The callback may return:
 
 ## API overview
 
+The package exports `LLMCookieBridge`, `ChatResponse`, `ChatChunk`,
+`CookieRefreshResult`, `BridgeError`, `AuthenticationError`, `ParseError`,
+`ProviderResponseError`, `RateLimitError`, `VerificationError`, and
+`VerificationFailure`.
+
 ### Factory
 
 ```python
-bridge = LLMCookieBridge.create(
+def create(
     provider,
+    *,
     cookies=None,
     cookie_header=None,
     headers=None,
@@ -379,7 +395,7 @@ bridge = LLMCookieBridge.create(
     allow_custom_base_url=False,
     follow_redirects=False,
     **provider_kwargs,
-)
+): ...
 ```
 
 ### Lifecycle
@@ -627,6 +643,8 @@ The public exception types are:
 - `ProviderResponseError` — provider returned a non-2xx HTTP response
 - `ParseError` — response could not be parsed
 - `RateLimitError` — provider indicated usage or rate limiting
+- `VerificationError` — provider session verification failed (subclass of `BridgeError`; exposes `provider`, `failure`, and `status_code`)
+- `VerificationFailure` — machine-readable reason attached to `VerificationError` (`expired_cookie`, `rate_limited`, `network_error`, `provider_changed`, `unexpected_response`)
 
 Example:
 

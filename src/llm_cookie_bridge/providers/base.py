@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -13,13 +15,20 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..exceptions import AuthenticationError, ProviderResponseError
+from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
     maybe_await,
     merge_cookies,
     normalize_refresh_result,
     parse_cookie_header,
+)
+from ..verification import (
+    VerificationError,
+    VerificationFailure,
+    Verifier,
+    classify_request_error,
+    classify_status,
 )
 
 RefreshCallback = Callable[[str], Awaitable[dict[str, str] | None] | dict[str, str] | None]
@@ -56,7 +65,9 @@ def _validated_base_url(
         return base_url
     expected = urlparse(default_base_url)
     candidate = urlparse(base_url)
-    if candidate.scheme != "https" or candidate.hostname != expected.hostname:
+    candidate_host = (candidate.hostname or "").removesuffix(".")
+    expected_host = (expected.hostname or "").removesuffix(".")
+    if candidate.scheme != "https" or candidate_host != expected_host:
         raise ValueError(
             f"Refusing custom base_url for authenticated provider; expected https://{expected.hostname}"
         )
@@ -91,6 +102,9 @@ class BaseProvider(ABC):
         refresh_callback: RefreshCallback | None = None,
         allow_custom_base_url: bool = False,
         follow_redirects: bool = False,
+        verification_clock: Callable[[], float] = time.time,
+        verification_sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        verification_jitter: Callable[[], float] = random.random,
         retry_max_attempts: int = 3,
         retry_base_delay: float = 0.5,
         retry_max_delay: float = 10.0,
@@ -128,6 +142,13 @@ class BaseProvider(ABC):
             timeout=timeout,
             follow_redirects=follow_redirects,
             transport=transport,
+        )
+        self._verifier = Verifier(
+            self._client,
+            timeout=timeout,
+            clock=verification_clock,
+            sleeper=verification_sleeper,
+            jitter=verification_jitter,
         )
 
     @property
@@ -174,6 +195,35 @@ class BaseProvider(ABC):
     @abstractmethod
     async def refresh(self, force: bool = False) -> None:
         raise NotImplementedError
+
+    async def verify(self, force: bool = False) -> None:
+        """Verify using the adapter's existing refresh capabilities."""
+        status = None
+        try:
+            await self.refresh(force=force)
+            return
+        except AuthenticationError as exc:
+            failure = VerificationFailure.EXPIRED_COOKIE
+            cause: Exception = exc
+        except RateLimitError as exc:
+            failure = VerificationFailure.RATE_LIMITED
+            cause = exc
+        except ProviderResponseError as exc:
+            status = exc.status_code
+            failure = classify_status(status) or VerificationFailure.UNEXPECTED_RESPONSE
+            cause = exc
+        except httpx.RequestError as exc:
+            failure = classify_request_error(exc)
+            cause = exc
+        except (ParseError, ValueError) as exc:
+            failure = VerificationFailure.UNEXPECTED_RESPONSE
+            cause = exc
+        raise VerificationError(
+            self.provider_name,
+            failure,
+            f"{self.provider_name} verification failed",
+            status_code=status,
+        ) from cause
 
     @abstractmethod
     def stream_chat(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
@@ -268,9 +318,8 @@ class BaseProvider(ABC):
                         delay = min(self._retry_max_delay, backoff + uniform(0.0, jitter))
 
                 if not recover_auth and (delay is None or delay > self._retry_max_delay):
-                    body = await response.aread()
-                    message = body.decode(errors="ignore") if stream else response.text
-                    raise ProviderResponseError(self.provider_name, status, message[:500])
+                    await response.aread()
+                    raise ProviderResponseError(self.provider_name, status, response.text[:500])
 
             if delay is None:
                 retry_on_auth = False
@@ -279,3 +328,36 @@ class BaseProvider(ABC):
                 retries_left -= 1
                 backoff = min(self._retry_max_delay, backoff * 2)
                 await asyncio.sleep(delay)
+
+
+class VerifiedProvider(BaseProvider):
+    """Adapter with a read-only verification probe and a compatible refresh API."""
+
+    @abstractmethod
+    async def verify(self, force: bool = False) -> None:
+        raise NotImplementedError
+
+    async def refresh(self, force: bool = False) -> None:
+        try:
+            await self.verify(force=force)
+        except VerificationError as exc:
+            # Preserve the errors exposed by refresh and its auth callback.
+            if exc.__cause__ is not None:
+                raise exc.__cause__ from None
+            raise
+
+    async def _verify_get(
+        self,
+        path: str,
+        *,
+        auth_message: str,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        try:
+            return await self._verifier.get(
+                self.provider_name, path, headers=headers, accept_redirect=True
+            )
+        except VerificationError as exc:
+            if exc.status_code is not None and exc.status_code >= 400:
+                raise exc from AuthenticationError(auth_message)
+            raise

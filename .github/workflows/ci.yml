@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -60,3 +60,36 @@ jobs:
 
       - name: Validate distribution metadata
         run: python -m twine check dist/*
+
+      - name: Smoke test installed wheel
+        run: |
+          smoke_dir=$(mktemp -d)
+          python -m venv "$smoke_dir/venv"
+          "$smoke_dir/venv/bin/python" -m pip install dist/*.whl
+          cd "$smoke_dir"
+          "$smoke_dir/venv/bin/python" -I - <<'PY'
+          import asyncio
+
+          import httpx
+
+          from llm_cookie_bridge import LLMCookieBridge
+
+
+          def mock_chat(request: httpx.Request) -> httpx.Response:
+              assert request.method == "POST"
+              if request.url.path == "/api/chat/start":
+                  return httpx.Response(200, json={"conversations": [{"sid": "smoke-test"}]})
+              assert request.url.path == "/api/chat"
+              return httpx.Response(200, text='data: {"text": "wheel smoke test"}\n\n')
+
+
+          async def main() -> None:
+              transport = httpx.MockTransport(mock_chat)
+              async with LLMCookieBridge.create("pi", transport=transport) as bridge:
+                  response = await bridge.chat("Hello")
+              assert response.text == "wheel smoke test"
+              assert response.conversation_id == "smoke-test"
+
+
+          asyncio.run(main())
+          PY

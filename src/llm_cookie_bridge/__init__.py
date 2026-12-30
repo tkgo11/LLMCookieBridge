@@ -7,6 +7,7 @@ from .exceptions import (
     RateLimitError,
 )
 from .types import ChatChunk, ChatResponse, CookieRefreshResult
+from .verification import VerificationError, VerificationFailure
 
 __all__ = [
     "AuthenticationError",
@@ -18,4 +19,6 @@ __all__ = [
     "ParseError",
     "ProviderResponseError",
     "RateLimitError",
+    "VerificationError",
+    "VerificationFailure",
 ]
