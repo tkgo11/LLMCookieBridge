@@ -269,7 +269,11 @@ class BaseProvider(ABC):
                 functools.partial(self._bootstrap_auth, force=force), _RefreshMode.BOOTSTRAP
             )
         elif self._refresh_task is not None:
-            await asyncio.shield(self._refresh_task)
+            # A failed refresh may leave cached state behind. Force the fallback
+            # bootstrap to validate it before accepting it or invoking the callback.
+            await self._run_auth_refresh(
+                functools.partial(self._bootstrap_auth, force=True), _RefreshMode.BOOTSTRAP
+            )
 
     async def _bootstrap_auth(self, *, force: bool) -> None:
         try:

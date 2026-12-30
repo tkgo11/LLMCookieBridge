@@ -443,3 +443,46 @@ async def test_verify_waits_for_failed_refresh_before_installing_token(direct: b
         await bridge.provider.ensure_authenticated()
         assert (await bridge.provider.request("GET", "/resource")).status_code == 200
         assert calls == 2
+
+async def test_cached_auth_recovers_after_joining_failed_explicit_refresh() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+    callbacks = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        cookie = request.headers.get("cookie", "")
+        if request.url.path == "/resource":
+            assert request.headers["authorization"] == "Bearer new"
+            assert cookie == "session=fresh"
+            return httpx.Response(200)
+        calls.append(cookie)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        if cookie == "session=stale":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"accessToken": "new"})
+
+    async def callback(_: str) -> dict[str, str]:
+        nonlocal callbacks
+        callbacks += 1
+        await asyncio.sleep(0)
+        return {"session": "fresh"}
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "chatgpt", access_token="old", cookies={"session": "stale"},
+        refresh_callback=callback, transport=httpx.MockTransport(handler),
+    ) as bridge:
+        explicit = asyncio.create_task(bridge.refresh(force=True))
+        await started.wait()
+        callers = [asyncio.create_task(authenticated_request(bridge)) for _ in range(4)]
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(AuthenticationError):
+            await explicit
+        responses = await asyncio.gather(*callers)
+        assert [response.status_code for response in responses] == [200] * 4
+        assert bridge.provider._auth_state["access_token"] == "new"
+    assert calls == ["session=stale", "session=stale", "session=fresh"]
+    assert callbacks == 1
