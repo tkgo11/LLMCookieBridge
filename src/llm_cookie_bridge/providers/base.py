@@ -120,8 +120,22 @@ def _sanitize_headers(headers: dict[str, str] | None) -> dict[str, str]:
 class _RefreshMode(enum.IntEnum):
     IF_NEEDED = 0
     AUTHENTICATE = 1
-    RECOVER = 2
+    BOOTSTRAP = 2
+    RECOVER = 3
+    VERIFY = 4
 
+
+def _serialized_verify(method):
+    @functools.wraps(method)
+    async def wrapper(self, force: bool = False) -> None:
+        # Refresh invokes verification internally; do not wait on our own task.
+        if asyncio.current_task() is self._refresh_task:
+            await method(self, force=force)
+        else:
+            await self._run_auth_refresh(
+                functools.partial(method, self, force=force), _RefreshMode.VERIFY
+            )
+    return wrapper
 
 
 async def _read_bounded(response: httpx.Response, limit: int, *, truncate: bool) -> bytes:
@@ -252,7 +266,7 @@ class BaseProvider(ABC):
     async def ensure_authenticated(self, force: bool = False) -> None:
         if force or not self._auth_state:
             await self._run_auth_refresh(
-                functools.partial(self._bootstrap_auth, force=force), _RefreshMode.AUTHENTICATE
+                functools.partial(self._bootstrap_auth, force=force), _RefreshMode.BOOTSTRAP
             )
         elif self._refresh_task is not None:
             await asyncio.shield(self._refresh_task)
@@ -279,7 +293,15 @@ class BaseProvider(ABC):
             if task is None or task.done():
                 break
             # Recovery needs the cookie callback, and a forced refresh cannot share a no-op.
-            satisfies_request = self._refresh_mode >= mode
+            satisfies_request = (
+                mode != _RefreshMode.VERIFY
+                and self._refresh_mode != _RefreshMode.VERIFY
+                and self._refresh_mode >= mode
+            )
+            success_satisfies = satisfies_request or (
+                mode == _RefreshMode.BOOTSTRAP
+                and self._refresh_mode == _RefreshMode.AUTHENTICATE
+            )
             try:
                 await asyncio.shield(task)
             except Exception:
@@ -287,7 +309,7 @@ class BaseProvider(ABC):
                     raise
                 # An insufficient refresh cannot determine the outcome of this request.
                 continue
-            if satisfies_request:
+            if success_satisfies:
                 return
 
         self._refresh_mode = mode
@@ -329,6 +351,7 @@ class BaseProvider(ABC):
     async def refresh(self, force: bool = False) -> None:
         raise NotImplementedError
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         """Verify using the adapter's existing refresh capabilities."""
         status = None

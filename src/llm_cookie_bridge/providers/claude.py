@@ -11,13 +11,14 @@ from ..sse import iter_sse
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
 from ..verification import VerificationError, VerificationFailure
-from .base import VerifiedProvider
+from .base import VerifiedProvider, _serialized_verify
 
 
 class ClaudeProvider(VerifiedProvider):
     provider_name = "claude"
     default_base_url = "https://claude.ai"
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("organization_id") and not force:
             return

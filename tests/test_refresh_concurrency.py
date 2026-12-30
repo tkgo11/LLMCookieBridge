@@ -368,3 +368,78 @@ async def test_poe_chat_state_survives_failed_concurrent_refresh() -> None:
         assert bridge.provider._auth_state["chat_code"] == "code"
         assert bridge.provider._auth_state["chat_id"] == 123
         assert bridge.provider._auth_state["formkey"] == "old"
+
+async def test_bootstrap_recovers_after_joining_failed_explicit_refresh() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+    callbacks = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        cookie = request.headers.get("cookie", "")
+        calls.append(cookie)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        if cookie == "session=stale":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"accessToken": "new"})
+
+    def callback(_: str) -> dict[str, str]:
+        nonlocal callbacks
+        callbacks += 1
+        return {"session": "fresh"}
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "chatgpt", cookies={"session": "stale"}, refresh_callback=callback,
+        transport=httpx.MockTransport(handler),
+    ) as bridge:
+        explicit = asyncio.create_task(bridge.refresh(force=True))
+        await started.wait()
+        bootstrap = asyncio.create_task(bridge.provider.ensure_authenticated())
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(AuthenticationError):
+            await explicit
+        await bootstrap
+        assert bridge.provider.client.headers["authorization"] == "Bearer new"
+    assert calls == ["session=stale", "session=stale", "session=fresh"]
+    assert callbacks == 1
+
+
+@pytest.mark.parametrize("direct", [False, True])
+async def test_verify_waits_for_failed_refresh_before_installing_token(direct: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/resource":
+            assert request.headers["authorization"] == "Bearer verified"
+            return httpx.Response(200)
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+            return httpx.Response(401)
+        return httpx.Response(200, json={"accessToken": "verified"})
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "chatgpt", access_token="old", transport=httpx.MockTransport(handler),
+    ) as bridge:
+        refresh = asyncio.create_task(bridge.refresh(force=True))
+        await started.wait()
+        verify = asyncio.create_task(
+            bridge.provider.verify(force=True) if direct else bridge.verify(force=True)
+        )
+        await asyncio.sleep(0)
+        assert calls == 1
+        release.set()
+        with pytest.raises(AuthenticationError):
+            await refresh
+        await verify
+        assert bridge.provider._auth_state["access_token"] == "verified"
+        await bridge.provider.ensure_authenticated()
+        assert (await bridge.provider.request("GET", "/resource")).status_code == 200
+        assert calls == 2
