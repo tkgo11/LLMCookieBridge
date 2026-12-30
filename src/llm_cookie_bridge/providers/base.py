@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .._limits import DEFAULT_MAX_RESPONSE_BYTES, MAX_ERROR_SNIPPET_BYTES
 from ..exceptions import AuthenticationError, ParseError, ProviderResponseError, RateLimitError
 from ..types import ChatChunk, ChatResponse
 from ..utils import (
@@ -84,6 +85,21 @@ def _sanitize_headers(headers: dict[str, str] | None) -> dict[str, str]:
             raise ValueError(f"Custom header '{key}' is reserved and cannot be overridden")
         sanitized[lower] = value
     return sanitized
+
+
+async def _read_bounded(response: httpx.Response, limit: int, *, truncate: bool) -> bytes:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        remaining = limit - len(body)
+        if len(chunk) > remaining:
+            if not truncate:
+                raise ParseError("Provider response exceeds byte limit")
+            body.extend(chunk[:remaining])
+            break
+        body.extend(chunk)
+        if truncate and len(body) == limit:
+            break
+    return bytes(body)
 
 
 class BaseProvider(ABC):
@@ -267,7 +283,10 @@ class BaseProvider(ABC):
         async with self._request_with_retries(
             method, url, retry_on_auth=retry_on_auth, stream=False, **kwargs
         ) as response:
-            await response.aread()
+            # Preserve httpx's normal buffered Response interface for callers.
+            response._content = await _read_bounded(
+                response, DEFAULT_MAX_RESPONSE_BYTES, truncate=False
+            )
             return response
 
     def stream_request(
@@ -310,7 +329,7 @@ class BaseProvider(ABC):
 
                 recover_auth = retry_on_auth and status in {401, 403}
                 if recover_auth:
-                    await response.aread()
+                    await response.aclose()
                 elif replayable and retries_left and status in _RETRYABLE_STATUSES:
                     delay = _retry_after_seconds(response.headers.get("Retry-After", ""))
                     if delay is None:
@@ -318,8 +337,9 @@ class BaseProvider(ABC):
                         delay = min(self._retry_max_delay, backoff + uniform(0.0, jitter))
 
                 if not recover_auth and (delay is None or delay > self._retry_max_delay):
-                    await response.aread()
-                    raise ProviderResponseError(self.provider_name, status, response.text[:500])
+                    body = await _read_bounded(response, MAX_ERROR_SNIPPET_BYTES, truncate=True)
+                    message = body.decode(response.encoding or "utf-8", errors="replace")[:500]
+                    raise ProviderResponseError(self.provider_name, status, message)
 
             if delay is None:
                 retry_on_auth = False
