@@ -267,3 +267,104 @@ async def test_request_401_recovery_is_bounded(session_status: int) -> None:
             with pytest.raises(ProviderResponseError, match="HTTP 401"):
                 await bridge.provider.request("GET", "/resource")
             assert calls == ["/resource", SESSION_PATH, "/resource"]
+
+async def test_recovery_continues_after_insufficient_refresh_fails() -> None:
+    started = asyncio.Event()
+    rejected = asyncio.Event()
+    validations = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        cookie = request.headers.get("cookie", "")
+        if request.url.path == SESSION_PATH:
+            validations.append(cookie)
+            if cookie == "session=stale":
+                started.set()
+                await rejected.wait()
+                await asyncio.sleep(0)
+                return httpx.Response(401)
+            return httpx.Response(200, json={"accessToken": "new"})
+        if cookie == "session=stale":
+            rejected.set()
+            return httpx.Response(401)
+        return httpx.Response(200)
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "chatgpt", cookies={"session": "stale"},
+        refresh_callback=lambda _: {"session": "fresh"}, transport=httpx.MockTransport(handler),
+    ) as bridge:
+        explicit = asyncio.create_task(bridge.refresh(force=True))
+        await started.wait()
+        response = await bridge.provider.request("GET", "/resource")
+        with pytest.raises(AuthenticationError):
+            await explicit
+        assert response.status_code == 200
+    assert validations == ["session=stale", "session=fresh"]
+
+
+async def test_close_cancels_and_awaits_shielded_refresh() -> None:
+    callback_started = asyncio.Event()
+    callback_finished = asyncio.Event()
+    validations = 0
+
+    async def callback(_: str) -> dict[str, str]:
+        callback_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            callback_finished.set()
+        return {"session": "fresh"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal validations
+        validations += 1
+        return httpx.Response(401)
+
+    async with asyncio.timeout(5):
+        bridge = LLMCookieBridge.create("chatgpt", refresh_callback=callback, transport=httpx.MockTransport(handler))
+        caller = asyncio.create_task(bridge.provider.ensure_authenticated())
+        await callback_started.wait()
+        task = bridge.provider._refresh_task
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await bridge.aclose()
+        assert callback_finished.is_set()
+        assert task is not None and task.done() and task.cancelled()
+        assert bridge.provider.client.is_closed
+        assert validations == 1
+
+
+async def test_poe_chat_state_survives_failed_concurrent_refresh() -> None:
+    chat_started = asyncio.Event()
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/"
+        refresh_started.set()
+        await release_refresh.wait()
+        return httpx.Response(200, text="no formkey")
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "poe", cookies={"p-b": "b", "p-lat": "lat"}, formkey="old",
+        transport=httpx.MockTransport(handler),
+    ) as bridge:
+        async def gql(operation: str, variables: dict) -> dict:
+            if operation == "SendMessageMutation":
+                chat_started.set()
+                await refresh_started.wait()
+                return {"data": {"messageEdgeCreate": {"status": "success", "chat": {"chatCode": "code", "chatId": 123}}}}
+            return {"data": {"chatOfCode": {"messagesConnection": {"edges": [{"node": {"author": "bot", "state": "complete", "text": "hello"}}]}}}}
+
+        bridge.provider._gql = gql
+        chat = asyncio.create_task(bridge.chat("hello"))
+        await chat_started.wait()
+        refresh = asyncio.create_task(bridge.refresh(force=True))
+        await refresh_started.wait()
+        await chat
+        release_refresh.set()
+        with pytest.raises(AuthenticationError):
+            await refresh
+        assert bridge.provider._auth_state["chat_code"] == "code"
+        assert bridge.provider._auth_state["chat_id"] == 123
+        assert bridge.provider._auth_state["formkey"] == "old"

@@ -156,7 +156,9 @@ class BaseProvider(ABC):
         self.refresh_callback = refresh_callback
         self._refresh_task: asyncio.Task[None] | None = None
         self._refresh_mode = _RefreshMode.IF_NEEDED
-        self._auth_state: dict[str, Any] = {}
+        self._shared_auth_state: dict[str, Any] = {}
+        self._refresh_auth_state: dict[str, Any] | None = None
+        self._closed = False
         self._conversation_id: str | None = None
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
@@ -178,6 +180,12 @@ class BaseProvider(ABC):
         )
 
     @property
+    def _auth_state(self) -> dict[str, Any]:
+        if self._refresh_auth_state is not None and asyncio.current_task() is self._refresh_task:
+            return self._refresh_auth_state
+        return self._shared_auth_state
+
+    @property
     def client(self) -> httpx.AsyncClient:
         return self._client
 
@@ -186,6 +194,11 @@ class BaseProvider(ABC):
         return dict(self._client.cookies.items())
 
     async def close(self) -> None:
+        self._closed = True
+        task = self._refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self._client.aclose()
 
     async def __aenter__(self) -> Self:
@@ -229,10 +242,21 @@ class BaseProvider(ABC):
     async def _run_auth_refresh(
         self, refresh: Callable[[], Awaitable[None]], mode: _RefreshMode
     ) -> None:
-        while (task := self._refresh_task) is not None and not task.done():
+        while True:
+            if self._closed:
+                raise RuntimeError("Provider is closed")
+            task = self._refresh_task
+            if task is None or task.done():
+                break
             # Recovery needs the cookie callback, and a forced refresh cannot share a no-op.
             satisfies_request = self._refresh_mode >= mode
-            await asyncio.shield(task)
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                if satisfies_request:
+                    raise
+                # An insufficient refresh cannot determine the outcome of this request.
+                continue
             if satisfies_request:
                 return
 
@@ -250,18 +274,26 @@ class BaseProvider(ABC):
 
     async def _refresh_with_rollback(self, refresh: Callable[[], Awaitable[None]]) -> None:
         cookies = httpx.Cookies(self.client.cookies)
-        auth_state = self._auth_state.copy()
+        auth_state = self._shared_auth_state.copy()
+        self._refresh_auth_state = auth_state.copy()
         headers = self.client.headers.copy()
         try:
             await refresh()
         except BaseException:
             self.client.cookies.clear()
             self.client.cookies.update(cookies)
-            self._auth_state.clear()
-            self._auth_state.update(auth_state)
             self.client.headers.clear()
             self.client.headers.update(headers)
             raise
+        else:
+            # Commit only refresh-owned changes, preserving concurrent chat updates.
+            for key in auth_state.keys() - self._refresh_auth_state.keys():
+                self._shared_auth_state.pop(key, None)
+            for key, value in self._refresh_auth_state.items():
+                if key not in auth_state or auth_state[key] != value:
+                    self._shared_auth_state[key] = value
+        finally:
+            self._refresh_auth_state = None
 
     @abstractmethod
     async def refresh(self, force: bool = False) -> None:
