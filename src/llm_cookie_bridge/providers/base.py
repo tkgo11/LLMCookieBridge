@@ -203,20 +203,20 @@ class BaseProvider(ABC):
                 await self._recover_auth()
             else:
                 if response.status_code >= 400:
-                    body = await response.aread()
+                    await response.aread()
                     raise ProviderResponseError(
                         self.provider_name,
                         response.status_code,
-                        body.decode(errors="ignore")[:500],
+                        response.text[:500],
                     )
                 yield response
                 return
         async with self._client.stream(method, url, **kwargs) as retry_response:
             if retry_response.status_code >= 400:
-                body = await retry_response.aread()
+                await retry_response.aread()
                 raise ProviderResponseError(
                     self.provider_name,
                     retry_response.status_code,
-                    body.decode(errors="ignore")[:500],
+                    retry_response.text[:500],
                 )
             yield retry_response
