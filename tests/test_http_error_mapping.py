@@ -66,7 +66,9 @@ async def test_error_statuses_and_retry_limit(streaming: bool, status: int) -> N
         streams.append(stream)
         return httpx.Response(status, stream=stream)
 
-    async with TestProvider(transport=httpx.MockTransport(handler)) as provider:
+    # Disable transient retries so this contract pins status mapping and auth recovery only;
+    # bounded retries for 429/5xx are covered by tests/test_http_retry.py.
+    async with TestProvider(transport=httpx.MockTransport(handler), retry_max_attempts=1) as provider:
         with pytest.raises(ProviderResponseError) as caught:
             await perform(provider, streaming)
         error = caught.value
