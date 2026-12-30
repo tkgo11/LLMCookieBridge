@@ -7,9 +7,13 @@ import uuid
 from difflib import SequenceMatcher
 from typing import Any
 
+from .exceptions import ParseError
 from .types import CookieRefreshResult
 
-_COOKIE_PAIR_RE = re.compile(r"\s*([^=;\s]+)=([^;]*)")
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_SET_COOKIE_ATTRIBUTES = {
+    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "partitioned",
+}
 _FRAME_LENGTH_RE = re.compile(r"(\d+)\n")
 
 
@@ -27,16 +31,46 @@ def _utf16_prefix_length(text: str, units: int) -> int:
 
 
 def parse_cookie_header(cookie_header: str | None) -> dict[str, str]:
+    """Parse a request Cookie header; the last duplicate name wins.
+
+    Set-Cookie attributes and malformed headers are rejected, without including
+    the supplied credentials in the error message.
+    """
     if not cookie_header:
         return {}
+    if any(ord(char) < 32 or ord(char) >= 127 for char in cookie_header):
+        raise ParseError("Invalid cookie header")
+    parts: list[str] = []
+    start = 0
+    quoted = False
+    for index, char in enumerate(cookie_header):
+        if char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            parts.append(cookie_header[start:index])
+            start = index + 1
+    if quoted:
+        raise ParseError("Invalid cookie header")
+    parts.append(cookie_header[start:])
     cookies: dict[str, str] = {}
-    for part in cookie_header.split(";"):
+    for part in parts:
         part = part.strip()
         if not part:
             continue
-        match = _COOKIE_PAIR_RE.match(part)
-        if match:
-            cookies[match.group(1)] = match.group(2)
+        name, separator, value = part.partition("=")
+        name, value = name.strip(), value.strip()
+        if not separator or not _COOKIE_NAME_RE.fullmatch(name):
+            raise ParseError("Invalid cookie header")
+        # These names after a cookie indicate a Set-Cookie response, not a
+        # Cookie request header. Reject rather than forward its attributes.
+        if cookies and name.lower() in _SET_COOKIE_ATTRIBUTES:
+            raise ParseError("Set-Cookie attributes are not a Cookie header")
+        if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+            if '"' in value[1:-1]:
+                raise ParseError("Invalid cookie header")
+        elif '"' in value:
+            raise ParseError("Invalid cookie header")
+        cookies[name] = value
     return cookies
 
 
