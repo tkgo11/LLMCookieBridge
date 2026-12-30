@@ -66,7 +66,9 @@ async def test_error_body_bounded_and_closed(streaming, retry):
         if retry and calls == 1:
             return httpx.Response(401, stream=Body([b'auth']))
         return httpx.Response(500, stream=body)
-    async with Provider(transport=httpx.MockTransport(handler)) as provider:
+    # Bounded transient retries for 429/5xx are covered by tests/test_http_retry.py; disable
+    # them here so this test pins error-body bounding and auth recovery only.
+    async with Provider(transport=httpx.MockTransport(handler), retry_max_attempts=1) as provider:
         async def recover():
             pass
         provider._recover_auth = recover

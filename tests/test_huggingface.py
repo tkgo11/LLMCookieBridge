@@ -78,3 +78,56 @@ async def test_huggingface_custom_model() -> None:
         response = await bridge.chat("Hello!", model="mistralai/Mixtral-8x7B-Instruct-v0.1")
 
     assert response.text == "Hello from HF!"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "expected_model"),
+    [
+        ([{"id": "test/active-model"}], "test/active-model"),
+        ([], "meta-llama/Meta-Llama-3.1-70B-Instruct"),
+    ],
+)
+async def test_huggingface_retries_only_model_discovery(
+    models: list[dict[str, str]],
+    expected_model: str,
+) -> None:
+    bootstrap_paths: list[str] = []
+    delays: list[float] = []
+    model_responses = iter(
+        [
+            httpx.Response(429, json={"error": "Too Many Requests"}),
+            httpx.Response(200, json=models),
+        ]
+    )
+    recorded_chat = _make_handler()
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path in {"/chat", "/chat/api/v2/models"}:
+            assert request.method == "GET"
+            assert "hf-chat=test-cookie-value" in request.headers["cookie"]
+            bootstrap_paths.append(path)
+        if path == "/chat/api/v2/models":
+            assert request.headers["referer"] == "https://huggingface.co/chat"
+            return next(model_responses)
+        if path == "/chat/conversation":
+            assert json.loads(request.content)["model"] == expected_model
+        return recorded_chat(request)
+
+    bridge = LLMCookieBridge.create(
+        "huggingface",
+        cookies={"hf-chat": "test-cookie-value"},
+        transport=httpx.MockTransport(handler),
+        verification_sleeper=sleep,
+    )
+    async with bridge:
+        await bridge.refresh()
+        response = await bridge.chat("Hello!")
+
+    assert response.text == "Hello from HF!"
+    assert bootstrap_paths == ["/chat", "/chat/api/v2/models", "/chat/api/v2/models"]
+    assert len(delays) == 1

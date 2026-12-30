@@ -8,25 +8,56 @@ from ..exceptions import AuthenticationError, RateLimitError
 from ..sse import iter_sse
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
-from .base import BaseProvider
+from ..verification import VerificationError, VerificationFailure
+from .base import VerifiedProvider
 
 
-class ClaudeProvider(BaseProvider):
+class ClaudeProvider(VerifiedProvider):
     provider_name = "claude"
     default_base_url = "https://claude.ai"
 
-    async def refresh(self, force: bool = False) -> None:
+    async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("organization_id") and not force:
             return
-        response = await self.client.get("/api/organizations")
-        if response.status_code >= 400:
-            raise AuthenticationError("Claude organization discovery failed")
-        payload = response.json()
+        response = await self._verify_get(
+            "/api/organizations", auth_message="Claude organization discovery failed"
+        )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise VerificationError(
+                self.provider_name,
+                VerificationFailure.UNEXPECTED_RESPONSE,
+                "Expected a Claude organization list",
+                status_code=response.status_code,
+            ) from exc
         if not isinstance(payload, list) or not payload:
-            raise AuthenticationError("Claude organization list was empty")
-        org_id = payload[0].get("uuid")
+            failure = (
+                VerificationFailure.EXPIRED_COOKIE
+                if isinstance(payload, list)
+                else VerificationFailure.UNEXPECTED_RESPONSE
+            )
+            message = "Claude organization list was empty"
+            raise VerificationError(
+                self.provider_name, failure, message, status_code=response.status_code
+            ) from AuthenticationError(message)
+        try:
+            org_id = payload[0].get("uuid")
+        except AttributeError as exc:
+            raise VerificationError(
+                self.provider_name,
+                VerificationFailure.UNEXPECTED_RESPONSE,
+                "Expected a Claude organization object",
+                status_code=response.status_code,
+            ) from exc
         if not org_id:
-            raise AuthenticationError("Claude organization UUID missing")
+            message = "Claude organization UUID missing"
+            raise VerificationError(
+                self.provider_name,
+                VerificationFailure.PROVIDER_CHANGED,
+                message,
+                status_code=response.status_code,
+            ) from AuthenticationError(message)
         self._auth_state["organization_id"] = org_id
 
     async def _create_chat(self) -> str:

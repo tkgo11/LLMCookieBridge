@@ -4,39 +4,73 @@ import inspect
 import json
 import re
 import uuid
-from difflib import SequenceMatcher
 from typing import Any
 
+from .exceptions import ParseError
 from .types import CookieRefreshResult
 
-_COOKIE_PAIR_RE = re.compile(r"\s*([^=;\s]+)=([^;]*)")
-_FRAME_LENGTH_RE = re.compile(r"(\d+)\n")
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_SET_COOKIE_ATTRIBUTES = {
+    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "partitioned",
+}
+_FRAME_LENGTH_RE = re.compile(r"([0-9]+)\n")
+_MAX_FRAME_UNITS = 16 * 1024 * 1024
 
 
-def _utf16_prefix_length(text: str, units: int) -> int:
-    count = 0
+def _utf16_prefix_length(text: str, start: int, units: int) -> int | None:
+    """Return the end index for a complete UTF-16 prefix, or None."""
+    end = start
     used = 0
-    while count < len(text) and used < units:
-        char = text[count]
-        width = 2 if ord(char) > 0xFFFF else 1
+    while end < len(text) and used < units:
+        width = 2 if ord(text[end]) > 0xFFFF else 1
         if used + width > units:
-            break
+            return None
         used += width
-        count += 1
-    return count
+        end += 1
+    return end if used == units else None
 
 
 def parse_cookie_header(cookie_header: str | None) -> dict[str, str]:
+    """Parse a request Cookie header; the last duplicate name wins.
+
+    Set-Cookie attributes and malformed headers are rejected, without including
+    the supplied credentials in the error message.
+    """
     if not cookie_header:
         return {}
+    if any(ord(char) < 32 or ord(char) >= 127 for char in cookie_header):
+        raise ParseError("Invalid cookie header")
+    parts: list[str] = []
+    start = 0
+    quoted = False
+    for index, char in enumerate(cookie_header):
+        if char == '"':
+            quoted = not quoted
+        elif char == ";" and not quoted:
+            parts.append(cookie_header[start:index])
+            start = index + 1
+    if quoted:
+        raise ParseError("Invalid cookie header")
+    parts.append(cookie_header[start:])
     cookies: dict[str, str] = {}
-    for part in cookie_header.split(";"):
+    for part in parts:
         part = part.strip()
         if not part:
             continue
-        match = _COOKIE_PAIR_RE.match(part)
-        if match:
-            cookies[match.group(1)] = match.group(2)
+        name, separator, value = part.partition("=")
+        name, value = name.strip(), value.strip()
+        if not separator or not _COOKIE_NAME_RE.fullmatch(name):
+            raise ParseError("Invalid cookie header")
+        # These names after a cookie indicate a Set-Cookie response, not a
+        # Cookie request header. Reject rather than forward its attributes.
+        if cookies and name.lower() in _SET_COOKIE_ATTRIBUTES:
+            raise ParseError("Set-Cookie attributes are not a Cookie header")
+        if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+            if '"' in value[1:-1]:
+                raise ParseError("Invalid cookie header")
+        elif '"' in value:
+            raise ParseError("Invalid cookie header")
+        cookies[name] = value
     return cookies
 
 
@@ -55,6 +89,8 @@ def compact_json(data: Any) -> str:
 def nested_get(data: Any, path: list[int | str], default: Any = None) -> Any:
     current = data
     for key in path:
+        if isinstance(key, bool):
+            return default
         if isinstance(key, int):
             if isinstance(current, list) and -len(current) <= key < len(current):
                 current = current[key]
@@ -75,15 +111,7 @@ def compute_delta(current: str, previous: str) -> str:
         return current
     if current.startswith(previous):
         return current[len(previous) :]
-    if previous in current:
-        idx = current.rfind(previous)
-        if idx != -1:
-            return current[idx + len(previous) :]
-    matcher = SequenceMatcher(None, previous, current)
-    blocks = [block for block in matcher.get_matching_blocks() if block.size > 0]
-    if blocks:
-        block = blocks[-1]
-        return current[block.b + block.size :]
+    # A rewrite cannot be represented as an append; return the new snapshot.
     return current
 
 
@@ -108,7 +136,13 @@ def normalize_refresh_result(value: Any) -> CookieRefreshResult:
 
 
 def parse_length_prefixed_json_frames(buffer: str) -> tuple[list[Any], str]:
-    content = buffer.removeprefix(")]}'")
+    prefix = ")]}'"
+    # Keep an incomplete anti-XSSI marker until it can be recognized.
+    leading = len(buffer) - len(buffer.lstrip())
+    candidate = buffer[leading:]
+    if candidate and prefix.startswith(candidate) and candidate != prefix:
+        return [], buffer
+    content = candidate.removeprefix(prefix) if candidate.startswith(prefix) else buffer
     consumed = 0
     frames: list[Any] = []
     total = len(content)
@@ -121,11 +155,15 @@ def parse_length_prefixed_json_frames(buffer: str) -> tuple[list[Any], str]:
         match = _FRAME_LENGTH_RE.match(content, pos=consumed)
         if not match:
             break
-        size = int(match.group(1))
+        digits = match.group(1).lstrip("0") or "0"
+        # Compare as text before conversion, including for Python's integer limit.
+        limit = str(_MAX_FRAME_UNITS)
+        if len(digits) > len(limit) or (len(digits) == len(limit) and digits > limit):
+            break
+        size = int(digits)
         start = match.end()
-        char_len = _utf16_prefix_length(content[start:], size)
-        end = start + char_len
-        if end > total:
+        end = _utf16_prefix_length(content, start, size)
+        if end is None:
             break
         chunk = content[start:end].strip()
         consumed = end
@@ -133,7 +171,7 @@ def parse_length_prefixed_json_frames(buffer: str) -> tuple[list[Any], str]:
             continue
         try:
             parsed = json.loads(chunk)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, list):
             frames.extend(parsed)
