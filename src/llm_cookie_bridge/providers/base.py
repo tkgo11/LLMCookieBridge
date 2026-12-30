@@ -93,7 +93,7 @@ def _validated_base_url(
             or "?" in base_url
             or "#" in base_url
             or ";" in candidate.path
-            or candidate.path not in ("", expected.path)
+            or candidate.path not in ("", expected.path, "/" if not expected.path else expected.path)
         ):
             raise ValueError(message)
     except ValueError as exc:

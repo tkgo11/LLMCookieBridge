@@ -63,7 +63,10 @@ def test_provider_creation(provider: str, host: str) -> None:
     url = f"https://{host.upper()}:443"
     bridge = LLMCookieBridge.create(provider, base_url=url)
     assert bridge.provider.base_url == url
-    for suffix in (":8443", ".", "/evil", "?x=1", "#fragment"):
+    root_url = f"https://{host}/"
+    bridge = LLMCookieBridge.create(provider, base_url=root_url)
+    assert bridge.provider.base_url == root_url
+    for suffix in (":8443", ".", "/evil", "/extra", "//", "?x=1", "#fragment"):
         with pytest.raises(ValueError, match="base_url"):
             LLMCookieBridge.create(provider, base_url=f"https://{host}{suffix}")
     with pytest.raises(ValueError, match="base_url"):
