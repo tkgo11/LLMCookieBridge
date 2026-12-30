@@ -8,10 +8,11 @@ from ..exceptions import AuthenticationError
 from ..sse import iter_sse
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
-from .base import BaseProvider
+from ..verification import VerificationError, VerificationFailure
+from .base import VerifiedProvider
 
 
-class ChatGPTProvider(BaseProvider):
+class ChatGPTProvider(VerifiedProvider):
     provider_name = "chatgpt"
     default_base_url = "https://chatgpt.com"
 
@@ -23,16 +24,32 @@ class ChatGPTProvider(BaseProvider):
             self.client.headers["accept"] = "text/event-stream"
             self.client.headers["content-type"] = "application/json"
 
-    async def refresh(self, force: bool = False) -> None:
+    async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("access_token") and not force:
             return
-        response = await self.client.get("/api/auth/session")
-        if response.status_code >= 400:
-            raise AuthenticationError("ChatGPT session bootstrap failed")
-        payload = response.json()
-        token = payload.get("accessToken") or payload.get("access_token")
+        response = await self._verify_get(
+            "/api/auth/session", auth_message="ChatGPT session bootstrap failed"
+        )
+        try:
+            payload = response.json()
+            token = payload.get("accessToken") or payload.get("access_token")
+        except (AttributeError, ValueError) as exc:
+            raise VerificationError(
+                self.provider_name,
+                VerificationFailure.UNEXPECTED_RESPONSE,
+                "Expected a ChatGPT session object",
+                status_code=response.status_code,
+            ) from exc
         if not token:
-            raise AuthenticationError("ChatGPT access token not present in session response")
+            failure = (
+                VerificationFailure.EXPIRED_COOKIE
+                if not payload or "accessToken" in payload or "access_token" in payload
+                else VerificationFailure.PROVIDER_CHANGED
+            )
+            message = "ChatGPT access token not present in session response"
+            raise VerificationError(
+                self.provider_name, failure, message, status_code=response.status_code
+            ) from AuthenticationError(message)
         self._auth_state["access_token"] = token
         self._auth_state["session"] = payload
         self.client.headers["authorization"] = f"Bearer {token}"
