@@ -7,8 +7,10 @@ from typing import Any
 
 import httpx
 
+from ..exceptions import ParseError
 from ..types import ChatChunk
 from ..utils import compact_json, random_uuid
+from ._common import _bounded_lines
 from .base import BaseProvider
 
 
@@ -16,7 +18,7 @@ class SciraProvider(BaseProvider):
     """Scira AI provider (scira.ai) — open-source AI search engine.
 
     Scira exposes a Vercel-AI-SDK ``/api/search`` endpoint that streams
-    data-protocol frames (``0:"<text>"`` lines).
+    the current UI-message SSE protocol and legacy data-protocol frames.
 
     Example (anonymous)::
 
@@ -57,6 +59,8 @@ class SciraProvider(BaseProvider):
         }
 
         latest_text = ""
+        modern_stream = False
+        modern_finished = False
 
         async with self.stream_request(
             "POST",
@@ -69,18 +73,39 @@ class SciraProvider(BaseProvider):
                 "referer": f"{self.base_url}/",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in _bounded_lines(response):
                 line = line.strip()
                 if not line:
                     continue
-                # Vercel AI SDK data protocol: 0:"text chunk"
                 token = ""
                 if line.startswith("0:"):
+                    # Older AI SDK data protocol.
                     try:
                         token = json.loads(line[2:])
                     except ValueError:
-                        token = line[2:].strip('"')
-                if not token:
+                        continue
+                elif line.startswith("data:"):
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        modern_finished = True
+                        break
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    modern_stream = True
+                    event_type = event.get("type")
+                    if event_type in ("error", "abort") or (
+                        event_type == "finish" and event.get("finishReason") == "error"
+                    ):
+                        raise ParseError("Scira stream ended with a provider error")
+                    if event_type == "finish":
+                        modern_finished = True
+                    elif event_type == "text-delta":
+                        token = event.get("delta", "")
+                if not isinstance(token, str) or not token:
                     continue
                 latest_text += token
                 yield ChatChunk(
@@ -90,6 +115,11 @@ class SciraProvider(BaseProvider):
                     conversation_id=chat_id,
                     raw=line,
                 )
+
+        if modern_stream and not modern_finished:
+            raise ParseError("Scira stream ended before its finish event")
+        if not latest_text:
+            raise ParseError("Scira stream returned no text")
 
         self._conversation_id = chat_id
         yield ChatChunk(

@@ -15,6 +15,7 @@ from .exceptions import BridgeError
 
 class VerificationFailure(StrEnum):
     EXPIRED_COOKIE = "expired_cookie"
+    ACCESS_CHALLENGE = "access_challenge"
     RATE_LIMITED = "rate_limited"
     NETWORK_ERROR = "network_error"
     PROVIDER_CHANGED = "provider_changed"
@@ -102,6 +103,12 @@ class Verifier:
                 error = VerificationError(provider, failure, f"{provider} verification request failed")
             else:
                 status = response.status_code
+                if response.headers.get("cf-mitigated", "").lower() == "challenge":
+                    raise VerificationError(
+                        provider, VerificationFailure.ACCESS_CHALLENGE,
+                        f"{provider} verification encountered an access challenge",
+                        status_code=status,
+                    )
                 failure = classify_status(status)
                 if failure is None or (accept_redirect and response.is_redirect):
                     return response

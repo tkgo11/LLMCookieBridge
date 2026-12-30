@@ -323,9 +323,17 @@ class BaseProvider(ABC):
             delay = None
             async with self._client.stream(method, url, **kwargs) as response:
                 status = response.status_code
-                if status < 400:
+                # Challenge pages and redirects aren't successful provider responses.
+                # Do not replay a request or refresh credentials to a challenge page.
+                if response.headers.get("cf-mitigated", "").lower() == "challenge":
+                    raise ProviderResponseError(self.provider_name, status, "Access challenge")
+                if 200 <= status < 300:
                     yield response
                     return
+                if 300 <= status < 400:
+                    raise ProviderResponseError(
+                        self.provider_name, status, "Unexpected redirect"
+                    )
 
                 recover_auth = retry_on_auth and status in {401, 403}
                 if recover_auth:
@@ -378,6 +386,8 @@ class VerifiedProvider(BaseProvider):
                 self.provider_name, path, headers=headers, accept_redirect=True
             )
         except VerificationError as exc:
+            if exc.failure == VerificationFailure.ACCESS_CHALLENGE:
+                raise
             if exc.status_code is not None and exc.status_code >= 400:
                 raise exc from AuthenticationError(auth_message)
             raise

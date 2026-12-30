@@ -59,7 +59,7 @@ def _params():
         ("felo", {}, TXT),
         ("devv", {}, TXT),
         ("deepai", {}, TXT),
-        ("lmarena", {}, TXT),
+        ("lmarena", {"auth_token": "t"}, OAI),
         ("venice", {}, '{"kind": "response", "content": "Hello"}\n'),
         ("scira", {}, '0:"Hello"\n'),
         ("bolt", {}, '{"type": "text-delta", "textDelta": "Hello"}\n'),
@@ -70,6 +70,8 @@ def _params():
 @pytest.mark.asyncio
 async def test_new_provider_chat(name, kwargs, body):
     def handler(request: httpx.Request) -> httpx.Response:
+        if name == "zai" and request.url.path == "/api/v2/chats/new":
+            return httpx.Response(200, json={"data": {"id": "fixture-chat"}})
         return httpx.Response(200, text=body)
 
     bridge = LLMCookieBridge.create(
@@ -246,7 +248,7 @@ async def test_empty_stream_yields_done() -> None:
         return httpx.Response(200, text="data: [DONE]\n\n")
 
     bridge = LLMCookieBridge.create(
-        "lmarena", transport=httpx.MockTransport(handler)
+        "komo", transport=httpx.MockTransport(handler)
     )
     chunks = []
     async with bridge:

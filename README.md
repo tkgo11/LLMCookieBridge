@@ -12,7 +12,7 @@
 
 `llm-cookie-bridge` is a lightweight Python library that gives you a single async interface for talking to popular AI web apps through the same authenticated browser sessions you already use.
 
-It currently supports **61 providers**, grouped by category:
+It currently registers **61 provider adapters**, grouped by category. Registration and passing mocked tests are not evidence of live service compatibility; see the [provider compatibility audit](docs/provider-compatibility.md) for observed results and limitations.
 
 **Major AI web apps**
 
@@ -240,10 +240,10 @@ headers contain no domain information; copy them only from the intended host.
 | `characterai` | Character.AI | auth_token | `Authorization: Token <value>` header of any app request |
 | `qwen` | Qwen Chat | auth_token | `localStorage.getItem("token")` at chat.qwen.ai |
 | `tongyi` | Tongyi Qianwen | auth_token | `localStorage.getItem("token")` at www.qianwen.com |
-| `duckai` | DuckDuckGo AI | none | Anonymous; `x-vqd-4` token fetched automatically |
-| `zai` | Z.ai (GLM) | none / auth_token | Guest token fallback; account token unlocks higher limits |
+| `duckai` | DuckDuckGo AI | legacy / unverified | Current session bootstrap incompatible; do not automate the consumer service contrary to its terms |
+| `zai` | Z.ai (GLM) | `api_key` / legacy `auth_token` | Explicit official API key or authorized web session; guest flow currently unverified |
 | `kimi` | Kimi (Moonshot) | auth_token | Access token from a kimi.com session |
-| `lmarena` | LM Arena | none | Anonymous arena chat |
+| `lmarena` | Arena (formerly LM Arena) | `auth_token` | Official Arena API key; consumer-site automation is not supported |
 | `openrouter` | OpenRouter | auth_token | API key from openrouter.ai/keys |
 | `groq` | GroqCloud | auth_token | API key from console.groq.com |
 | `together` | Together AI | auth_token | API key from api.together.ai settings |
@@ -253,11 +253,11 @@ headers contain no domain information; copy them only from the intended host.
 | `chatglm` | ChatGLM (Zhipu) | auth_token | Web token from chatglm.cn |
 | `sparkdesk` | SparkDesk (iFlytek) | cookies | Session cookies from xinghuo.xfyun.cn |
 | `hailuo` | Hailuo (MiniMax) | auth_token | Web token from hailuo.ai |
-| `iask` | iAsk | none | Anonymous |
-| `scira` | Scira | none | Anonymous; Vercel data-protocol stream |
+| `iask` | iAsk | `api_key` / legacy web | API key from iAsk account settings; legacy route unverified |
+| `scira` | Scira | none | Current UI-message SSE and legacy Vercel data-protocol stream |
 | `komo` | Komo | none | Anonymous |
 | `andi` | Andi | none | Anonymous |
-| `felo` | Felo | none | Anonymous |
+| `felo` | Felo | `api_key` / legacy web | Explicit Felo API key; legacy route currently unavailable in audit |
 | `devv` | Devv | none | Anonymous dev-focused search |
 | `venice` | Venice AI | none | Anonymous, privacy-focused |
 | `deepai` | DeepAI | none | Anonymous |
@@ -283,6 +283,21 @@ headers contain no domain information; copy them only from the intended host.
 | `cody` | Sourcegraph Cody | auth_token | Sourcegraph access token |
 | `ai360` | 360 Zhinao | cookies | Session cookies from bot.n.cn |
 | `abacus` | Abacus ChatLLM | cookies | Session cookies from apps.abacus.ai |
+
+### Official API alternatives (explicit opt-in; may incur charges)
+
+These are documented provider APIs, not a way to obtain free web-chat access or bypass service safeguards. Supply keys only through local environment variables or a secrets manager; never paste them into chat, commit them, or send web cookies to API hosts. The library never automatically switches a web session to a potentially billed API.
+
+```python
+import os
+
+arena = LLMCookieBridge.create("lmarena", auth_token=os.environ["ARENA_API_KEY"])
+zai = LLMCookieBridge.create("zai", api_key=os.environ["ZAI_API_KEY"])
+felo = LLMCookieBridge.create("felo", api_key=os.environ["FELO_API_KEY"])
+iask = LLMCookieBridge.create("iask", api_key=os.environ["IASK_API_KEY"])
+```
+
+Arena now requires its official key because consumer-site automated access is restricted. The Arena and Z.ai official routes stream text; the Felo and iAsk official search/query routes return a complete answer as one normalized chunk (not token streaming). For Arena and Z.ai multi-turn API calls, provide the documented `messages` list yourself. Reflect the actual provider account's terms and billing entitlement, and obtain keys through its normal account setup. For the current validation status of these routes, see the audit.
 
 Notable provider options: `poe` accepts `bot=`, `coze` accepts `bot_id=`,
 `meta` accepts `birthday=` for anonymous ToS, and most providers accept
@@ -333,7 +348,7 @@ Every provider implements a best-effort `refresh()` flow:
 - **Character.AI**: verifies the bearer token by fetching the authenticated user profile
 - **Qwen Chat**: validates that an auth token is present
 - **Tongyi Qianwen**: validates that a Bearer token is present
-- **New providers**: token providers validate the token; cookie providers check session cookies; anonymous providers prime lightweight session state (e.g. DuckAI's `x-vqd-4` token or Z.ai's guest token)
+- **New providers**: token providers may check local credential presence only; cookie providers may check session cookies; some anonymous providers prime lightweight session state. An explicit access challenge is not an expired session; no challenge solving or account rotation is implemented.
 
 You can also provide a custom callback to renew cookies when a session expires.
 
@@ -644,7 +659,7 @@ The public exception types are:
 - `ParseError` — response could not be parsed
 - `RateLimitError` — provider indicated usage or rate limiting
 - `VerificationError` — provider session verification failed (subclass of `BridgeError`; exposes `provider`, `failure`, and `status_code`)
-- `VerificationFailure` — machine-readable reason attached to `VerificationError` (`expired_cookie`, `rate_limited`, `network_error`, `provider_changed`, `unexpected_response`)
+- `VerificationFailure` — machine-readable reason attached to `VerificationError` (`expired_cookie`, `access_challenge`, `rate_limited`, `network_error`, `provider_changed`, `unexpected_response`)
 
 Example:
 
