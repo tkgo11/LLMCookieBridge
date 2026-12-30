@@ -377,7 +377,8 @@ The callback may return:
 
 The package exports `LLMCookieBridge`, `ChatResponse`, `ChatChunk`,
 `CookieRefreshResult`, `BridgeError`, `AuthenticationError`, `ParseError`,
-`ProviderResponseError`, and `RateLimitError`.
+`ProviderResponseError`, `RateLimitError`, `VerificationError`, and
+`VerificationFailure`.
 
 ### Factory
 
@@ -626,6 +627,8 @@ The public exception types are:
 - `ProviderResponseError` — provider returned a non-2xx HTTP response
 - `ParseError` — response could not be parsed
 - `RateLimitError` — provider indicated usage or rate limiting
+- `VerificationError` — provider session verification failed (subclass of `BridgeError`; exposes `provider`, `failure`, and `status_code`)
+- `VerificationFailure` — machine-readable reason attached to `VerificationError` (`expired_cookie`, `rate_limited`, `network_error`, `provider_changed`, `unexpected_response`)
 
 Example:
 
