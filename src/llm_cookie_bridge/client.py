@@ -242,7 +242,10 @@ class LLMCookieBridge:
         return cls(instance)
 
     async def refresh(self, force: bool = False) -> None:
-        await self.provider.refresh(force=force)
+        if isinstance(self.provider, BaseProvider):
+            await self.provider._refresh_session(force)
+        else:
+            await self.provider.refresh(force=force)
 
     async def verify(self, force: bool = False) -> None:
         """Run the adapter's session check, raising VerificationError on failure.

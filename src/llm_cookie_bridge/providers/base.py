@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import enum
+import functools
 import random
 import time
 from abc import ABC, abstractmethod
@@ -115,6 +117,27 @@ def _sanitize_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return sanitized
 
 
+class _RefreshMode(enum.IntEnum):
+    IF_NEEDED = 0
+    AUTHENTICATE = 1
+    BOOTSTRAP = 2
+    RECOVER = 3
+    VERIFY = 4
+
+
+def _serialized_verify(method):
+    @functools.wraps(method)
+    async def wrapper(self, force: bool = False) -> None:
+        # Refresh invokes verification internally; do not wait on our own task.
+        if asyncio.current_task() is self._refresh_task:
+            await method(self, force=force)
+        else:
+            await self._run_auth_refresh(
+                functools.partial(method, self, force=force), _RefreshMode.VERIFY
+            )
+    return wrapper
+
+
 async def _read_bounded(response: httpx.Response, limit: int, *, truncate: bool) -> bytes:
     body = bytearray()
     async for chunk in response.aiter_bytes():
@@ -175,8 +198,11 @@ class BaseProvider(ABC):
         )
         self.idle_timeout = resolve_idle_timeout(idle_timeout)
         self.refresh_callback = refresh_callback
-        self._refresh_lock = asyncio.Lock()
-        self._auth_state: dict[str, Any] = {}
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_mode = _RefreshMode.IF_NEEDED
+        self._shared_auth_state: dict[str, Any] = {}
+        self._refresh_auth_state: dict[str, Any] | None = None
+        self._closed = False
         self._conversation_id: str | None = None
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
@@ -198,6 +224,12 @@ class BaseProvider(ABC):
         )
 
     @property
+    def _auth_state(self) -> dict[str, Any]:
+        if self._refresh_auth_state is not None and asyncio.current_task() is self._refresh_task:
+            return self._refresh_auth_state
+        return self._shared_auth_state
+
+    @property
     def client(self) -> httpx.AsyncClient:
         return self._client
 
@@ -206,6 +238,11 @@ class BaseProvider(ABC):
         return dict(self._client.cookies.items())
 
     async def close(self) -> None:
+        self._closed = True
+        task = self._refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self._client.aclose()
 
     async def __aenter__(self) -> Self:
@@ -228,20 +265,97 @@ class BaseProvider(ABC):
 
     async def ensure_authenticated(self, force: bool = False) -> None:
         if force or not self._auth_state:
-            async with self._refresh_lock:
-                if force or not self._auth_state:
-                    try:
-                        await self.refresh(force=force)
-                    except AuthenticationError:
-                        refreshed = await self._apply_refresh_callback()
-                        if not refreshed:
-                            raise
-                        await self.refresh(force=True)
+            await self._run_auth_refresh(
+                functools.partial(self._bootstrap_auth, force=force), _RefreshMode.BOOTSTRAP
+            )
+        elif self._refresh_task is not None:
+            # A failed refresh may leave cached state behind. Force the fallback
+            # bootstrap to validate it before accepting it or invoking the callback.
+            await self._run_auth_refresh(
+                functools.partial(self._bootstrap_auth, force=True), _RefreshMode.BOOTSTRAP
+            )
+
+    async def _bootstrap_auth(self, *, force: bool) -> None:
+        try:
+            await self.refresh(force=force)
+        except AuthenticationError:
+            if not await self._apply_refresh_callback():
+                raise
+            await self.refresh(force=True)
+
+    async def _refresh_session(self, force: bool) -> None:
+        mode = _RefreshMode.AUTHENTICATE if force or not self._auth_state else _RefreshMode.IF_NEEDED
+        await self._run_auth_refresh(functools.partial(self.refresh, force=force), mode)
+
+    async def _run_auth_refresh(
+        self, refresh: Callable[[], Awaitable[None]], mode: _RefreshMode
+    ) -> None:
+        while True:
+            if self._closed:
+                raise RuntimeError("Provider is closed")
+            task = self._refresh_task
+            if task is None or task.done():
+                break
+            # Recovery needs the cookie callback, and a forced refresh cannot share a no-op.
+            satisfies_request = (
+                mode != _RefreshMode.VERIFY
+                and self._refresh_mode != _RefreshMode.VERIFY
+                and self._refresh_mode >= mode
+            )
+            success_satisfies = satisfies_request or (
+                mode == _RefreshMode.BOOTSTRAP
+                and self._refresh_mode == _RefreshMode.AUTHENTICATE
+            )
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                if satisfies_request:
+                    raise
+                # An insufficient refresh cannot determine the outcome of this request.
+                continue
+            if success_satisfies:
+                return
+
+        self._refresh_mode = mode
+        task = self._refresh_task = asyncio.create_task(self._refresh_with_rollback(refresh))
+        task.add_done_callback(self._finish_auth_refresh)
+        # Cancelling a caller leaves the shared refresh running for other callers.
+        await asyncio.shield(task)
+
+    def _finish_auth_refresh(self, task: asyncio.Task[None]) -> None:
+        if self._refresh_task is task:
+            self._refresh_task = None
+        if not task.cancelled():
+            task.exception()  # Retrieve the error even if all callers were cancelled.
+
+    async def _refresh_with_rollback(self, refresh: Callable[[], Awaitable[None]]) -> None:
+        cookies = httpx.Cookies(self.client.cookies)
+        auth_state = self._shared_auth_state.copy()
+        self._refresh_auth_state = auth_state.copy()
+        headers = self.client.headers.copy()
+        try:
+            await refresh()
+        except BaseException:
+            self.client.cookies.clear()
+            self.client.cookies.update(cookies)
+            self.client.headers.clear()
+            self.client.headers.update(headers)
+            raise
+        else:
+            # Commit only refresh-owned changes, preserving concurrent chat updates.
+            for key in auth_state.keys() - self._refresh_auth_state.keys():
+                self._shared_auth_state.pop(key, None)
+            for key, value in self._refresh_auth_state.items():
+                if key not in auth_state or auth_state[key] != value:
+                    self._shared_auth_state[key] = value
+        finally:
+            self._refresh_auth_state = None
 
     @abstractmethod
     async def refresh(self, force: bool = False) -> None:
         raise NotImplementedError
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         """Verify using the adapter's existing refresh capabilities."""
         status = None
@@ -297,6 +411,9 @@ class BaseProvider(ABC):
         )
 
     async def _recover_auth(self) -> None:
+        await self._run_auth_refresh(self._refresh_after_rejection, _RefreshMode.RECOVER)
+
+    async def _refresh_after_rejection(self) -> None:
         refreshed = await self._apply_refresh_callback()
         await self.refresh(force=True)
         if not self._auth_state and not refreshed:

@@ -16,7 +16,7 @@ from ..utils import (
     parse_length_prefixed_json_frames,
 )
 from ..verification import VerificationError, VerificationFailure
-from .base import VerifiedProvider
+from .base import VerifiedProvider, _serialized_verify
 
 DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 
@@ -25,6 +25,7 @@ class GeminiProvider(VerifiedProvider):
     provider_name = "gemini"
     default_base_url = "https://gemini.google.com"
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("access_token") and not force:
             return

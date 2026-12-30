@@ -8,7 +8,7 @@ from ..exceptions import AuthenticationError
 from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
-from .base import VerifiedProvider
+from .base import VerifiedProvider, _serialized_verify
 
 
 class HuggingFaceProvider(VerifiedProvider):
@@ -39,6 +39,7 @@ class HuggingFaceProvider(VerifiedProvider):
     # A reasonable default – users can override via the ``model`` kwarg.
     DEFAULT_MODEL = "meta-llama/Meta-Llama-3.1-70B-Instruct"
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("model_id") and not force:
             return

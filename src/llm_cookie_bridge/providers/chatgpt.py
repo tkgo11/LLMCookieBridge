@@ -9,7 +9,7 @@ from ..sse import iter_sse
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
 from ..verification import VerificationError, VerificationFailure
-from .base import VerifiedProvider
+from .base import VerifiedProvider, _serialized_verify
 
 
 class ChatGPTProvider(VerifiedProvider):
@@ -24,6 +24,7 @@ class ChatGPTProvider(VerifiedProvider):
             self.client.headers["accept"] = "text/event-stream"
             self.client.headers["content-type"] = "application/json"
 
+    @_serialized_verify
     async def verify(self, force: bool = False) -> None:
         if self._auth_state.get("access_token") and not force:
             return
