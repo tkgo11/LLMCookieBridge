@@ -19,6 +19,7 @@ EXPORTS = {
     "AuthenticationError", "BridgeError", "ChatChunk", "ChatResponse",
     "CookieRefreshResult", "LLMCookieBridge", "ParseError",
     "ProviderResponseError", "RateLimitError",
+    "VerificationError", "VerificationFailure",
 }
 
 
