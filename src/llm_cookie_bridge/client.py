@@ -203,6 +203,7 @@ _PROVIDERS: dict[str, type[BaseProvider]] = {
 class LLMCookieBridge:
     def __init__(self, provider: BaseProvider) -> None:
         self.provider = provider
+        self._closed = False
 
     @classmethod
     def create(
@@ -219,6 +220,9 @@ class LLMCookieBridge:
         follow_redirects: bool = False,
         **provider_kwargs: Any,
     ) -> LLMCookieBridge:
+        if not isinstance(provider, str) or provider not in _PROVIDERS:
+            valid_names = ", ".join(sorted(_PROVIDERS))
+            raise ValueError(f"Invalid provider {provider!r}. Valid providers: {valid_names}")
         provider_cls = _PROVIDERS[provider]
         instance = provider_cls(
             cookies=cookies,
@@ -240,11 +244,19 @@ class LLMCookieBridge:
         return await self.provider.chat(message, **kwargs)
 
     async def stream(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
-        async for chunk in self.provider.stream_chat(message, **kwargs):
-            yield chunk
+        stream = self.provider.stream_chat(message, **kwargs)
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
 
     async def aclose(self) -> None:
-        await self.provider.close()
+        if not self._closed:
+            await self.provider.close()
+            self._closed = True
 
     async def __aenter__(self) -> Self:
         return self
