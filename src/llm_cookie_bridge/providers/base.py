@@ -11,7 +11,6 @@ from email.utils import parsedate_to_datetime
 from math import isfinite
 from random import uniform
 from typing import Any, Self
-from urllib.parse import urlparse
 
 import httpx
 
@@ -65,14 +64,41 @@ def _validated_base_url(
         return default_base_url
     if allow_custom_base_url:
         return base_url
-    expected = urlparse(default_base_url)
-    candidate = urlparse(base_url)
-    candidate_host = (candidate.hostname or "").removesuffix(".")
-    expected_host = (expected.hostname or "").removesuffix(".")
-    if candidate.scheme != "https" or candidate_host != expected_host:
-        raise ValueError(
-            f"Refusing custom base_url for authenticated provider; expected https://{expected.hostname}"
-        )
+    # urlsplit removes some control characters before parsing, so reject them first.
+    from urllib.parse import urlsplit
+
+    message = "Refusing custom base_url for authenticated provider: invalid or unexpected origin or path"
+    if any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 or char == "\\" for char in base_url):
+        raise ValueError(message)
+    try:
+        expected = urlsplit(default_base_url)
+        candidate = urlsplit(base_url)
+        hostname = candidate.hostname
+        port = candidate.port
+        # Reject encoded hostnames and ambiguous authority spellings, including empty ports.
+        authority = candidate.netloc
+        host_part = authority.rsplit(":", 1)[0] if port is not None else authority
+        if hostname and ":" in hostname:
+            host_part = host_part.removeprefix("[").removesuffix("]")
+        if (
+            not expected.hostname
+            or candidate.scheme != "https"
+            or not hostname
+            or hostname.endswith(".")
+            or "%" in hostname
+            or hostname.lower() != expected.hostname.lower()
+            or candidate.username is not None
+            or candidate.password is not None
+            or port not in (None, 443)
+            or host_part.lower() != hostname.lower()
+            or "?" in base_url
+            or "#" in base_url
+            or ";" in candidate.path
+            or candidate.path not in ("", expected.path, "/" if not expected.path else expected.path)
+        ):
+            raise ValueError(message)
+    except ValueError as exc:
+        raise ValueError(message) from exc
     return base_url
 
 
