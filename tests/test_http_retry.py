@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from llm_cookie_bridge.redaction import redact
+
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -90,7 +92,7 @@ async def test_attempt_limit_preserves_last_error(status, request_mode, sleeps, 
             await send(bridge.provider, request_mode)
 
     assert (caught.value.provider, caught.value.status_code) == ("duckai", status)
-    assert caught.value.message == "3:" + "x" * 498
+    assert caught.value.message == redact("3:" + "x" * 498)
     assert len(requests) == 4
     assert sleeps == [0.5, 1.0, 1.5]
 
@@ -266,7 +268,8 @@ async def test_stream_read_failure_surfaces_without_restarting(sleeps, mock_brid
                 assert await anext(chunks) == b"first chunk"
                 await anext(chunks)
 
-    assert caught.value is failure
+    assert caught.value is not failure
+    assert "interrupted" not in str(caught.value)
     assert body.closed
     assert len(requests) == 1
     assert sleeps == []

@@ -359,13 +359,16 @@ class VerifiedProvider(BaseProvider):
         raise NotImplementedError
 
     async def refresh(self, force: bool = False) -> None:
+        cause = None
         try:
             await self.verify(force=force)
+            return
         except VerificationError as exc:
             # Preserve the errors exposed by refresh and its auth callback.
-            if exc.__cause__ is not None:
-                raise exc.__cause__ from None
-            raise
+            if exc.__cause__ is None:
+                raise
+            cause = exc.__cause__
+        raise cause from None
 
     async def _verify_get(
         self,

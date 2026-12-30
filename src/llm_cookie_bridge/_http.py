@@ -10,8 +10,29 @@ from .exceptions import BridgeError
 from .redaction import redact
 
 
-def _transport_error(exc: Exception) -> BridgeError:
-    return BridgeError(f"HTTP transport failed ({type(exc).__name__}): {redact(str(exc))}")
+def _transport_error(exc: Exception) -> Exception:
+    # Retain the httpx / OS exception hierarchy without retaining the original
+    # exception, request, response, or any potentially credential-bearing fields.
+    message = f"HTTP transport failed ({type(exc).__name__}): {redact(str(exc))}"
+    if isinstance(exc, httpx.HTTPError):
+        original = next(
+            cls for cls in type(exc).__mro__
+            if cls.__module__ == "httpx" and issubclass(cls, httpx.HTTPError)
+        )
+        safe_type = type(f"Safe{original.__name__}", (original, BridgeError), {})
+        if issubclass(original, httpx.HTTPStatusError):
+            request = httpx.Request("GET", "https://redacted.invalid/")
+            response = httpx.Response(exc.response.status_code, request=request)
+            return safe_type(message, request=request, response=response)
+        if issubclass(original, httpx.RequestError):
+            return safe_type(message, request=None)
+        return safe_type(message)
+    original = next(
+        cls for cls in type(exc).__mro__
+        if cls.__module__ == "builtins" and issubclass(cls, OSError)
+    )
+    safe_type = type(f"Safe{original.__name__}", (original, BridgeError), {})
+    return safe_type(message)
 
 
 class _SafeStream(httpx.AsyncByteStream):
