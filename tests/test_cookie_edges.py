@@ -28,7 +28,9 @@ def test_invalid_headers_raise_without_echoing_secrets(header):
 
 
 def test_provider_host_case_and_trailing_dot():
-    assert _validated_base_url('https://example.com', 'https://EXAMPLE.COM.', False) == 'https://EXAMPLE.COM.'
+    assert _validated_base_url('https://example.com', 'https://EXAMPLE.COM', False) == 'https://EXAMPLE.COM'
+    with pytest.raises(ValueError):
+        _validated_base_url('https://example.com', 'https://EXAMPLE.COM.', False)
     with pytest.raises(ValueError):
         _validated_base_url('https://example.com', 'https://example.com.evil.test', False)
 

@@ -9,6 +9,7 @@ import httpx
 
 from .._limits import MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
 from ..exceptions import ParseError
+from ..sse import iter_bytes
 
 
 async def _bounded_lines(response: httpx.Response) -> AsyncIterator[str]:
@@ -16,7 +17,7 @@ async def _bounded_lines(response: httpx.Response) -> AsyncIterator[str]:
     line = bytearray()
     total = 0
     pending_cr = False
-    async for chunk in response.aiter_bytes():
+    async for chunk in iter_bytes(response):
         for byte in chunk:
             total += 1
             if total > MAX_STREAM_BYTES:

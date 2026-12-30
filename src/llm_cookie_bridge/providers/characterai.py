@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import random_uuid
 from .base import BaseProvider
@@ -243,7 +244,7 @@ class CharacterAIProvider(BaseProvider):
                 "accept": "application/json",
             },
         ) as response:
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 line = line.strip()
                 if not line:
                     continue

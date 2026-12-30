@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..exceptions import AuthenticationError
+from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import compact_json, random_uuid
 from .base import BaseProvider
@@ -96,7 +97,7 @@ class PhindProvider(BaseProvider):
                     f"Phind API error {response.status_code}: {redact(body.decode(errors='ignore'))}"
                 )
 
-            async for line in response.aiter_lines():
+            async for line in iter_lines(response):
                 if not line:
                     continue
                 if line.startswith("data: "):
