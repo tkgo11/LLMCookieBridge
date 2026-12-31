@@ -3,16 +3,12 @@ from __future__ import annotations
 import json
 import warnings
 from collections.abc import AsyncIterator
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 import httpx
 
 from .._limits import MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
 from ..exceptions import ParseError
-from ..types import ChatChunk
-
-if TYPE_CHECKING:
-    from .base import BaseProvider
 
 
 async def _bounded_lines(response: httpx.Response) -> AsyncIterator[str]:
@@ -98,32 +94,3 @@ def openai_finish_reason(obj: Any) -> str | None:
     if not choices or not isinstance(choices[0], dict):
         return None
     return choices[0].get("finish_reason")
-
-
-async def stream_official_chat(
-    provider: BaseProvider, path: str, payload: dict[str, Any]
-) -> AsyncIterator[ChatChunk]:
-    """Stream an explicitly selected, documented OpenAI-compatible API."""
-    latest_text = ""
-    response_id = None
-    async with provider.stream_request(
-        "POST", path, json=payload,
-        headers={"accept": "text/event-stream"}, retry_on_auth=False,
-    ) as response:
-        async for obj in iter_sse_json(response):
-            if isinstance(obj, dict):
-                if obj.get("error"):
-                    raise ParseError("Provider returned a stream error")
-                if isinstance(obj.get("id"), str):
-                    response_id = obj["id"]
-            token = openai_delta_text(obj)
-            if isinstance(token, str) and token:
-                latest_text += token
-                yield ChatChunk(provider=provider.provider_name, text=latest_text,
-                                delta=token, message_id=response_id, raw=obj)
-            if openai_finish_reason(obj) in ("stop", "length"):
-                break
-    if not latest_text:
-        raise ParseError("Provider stream returned no text")
-    yield ChatChunk(provider=provider.provider_name, text=latest_text,
-                    delta="", done=True, message_id=response_id)

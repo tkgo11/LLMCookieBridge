@@ -9,14 +9,14 @@ import httpx
 from ..exceptions import AuthenticationError, ParseError
 from ..types import ChatChunk
 from ..utils import compact_json
-from ._common import iter_sse_json, openai_delta_text, openai_finish_reason, stream_official_chat
+from ._common import iter_sse_json, openai_delta_text, openai_finish_reason
 from .base import BaseProvider
 
 
 class ZaiProvider(BaseProvider):
     """Z.ai provider (chat.z.ai) — Zhipu's international GLM chat app.
 
-    Z.ai previously issued guest JWTs. Explicit api_key selects the documented, potentially billed API instead of web sessions.
+    Z.ai uses web-session tokens or previously issued guest JWTs.
 
     Example (anonymous)::
 
@@ -46,27 +46,14 @@ class ZaiProvider(BaseProvider):
 
     DEFAULT_MODEL = "GLM-4.6"
 
-    def __init__(self, *, auth_token: str | None = None, api_key: str | None = None, **kwargs: Any) -> None:
-        self._official_api = api_key is not None
+    def __init__(self, *, auth_token: str | None = None, **kwargs: Any) -> None:
         self._explicit_web_token = bool(auth_token)
-        if self._official_api:
-            if not api_key:
-                raise ValueError("Z.ai api_key must not be empty")
-            if auth_token or kwargs.get("cookies") or kwargs.get("cookie_header"):
-                raise ValueError("Z.ai API does not accept web session tokens or cookies")
-            self.default_base_url = "https://api.z.ai"
-            kwargs.setdefault("retry_max_attempts", 1)
         super().__init__(**kwargs)
-        if self._official_api:
-            self._auth_state["api_key"] = True
-            self.client.headers["authorization"] = f"Bearer {api_key}"
-        elif auth_token:
+        if auth_token:
             self._auth_state["auth_token"] = auth_token
             self.client.headers["authorization"] = f"Bearer {auth_token}"
 
     async def refresh(self, force: bool = False) -> None:
-        if self._official_api:
-            return
         if self._auth_state.get("auth_token") and not force:
             return
         if self._explicit_web_token:
@@ -91,7 +78,7 @@ class ZaiProvider(BaseProvider):
             except (AttributeError, ValueError):
                 pass
         raise AuthenticationError(
-            "Z.ai guest session unavailable; use an authorized web session or explicit official api_key"
+            "Z.ai guest session unavailable; use an authorized web session"
         )
 
     async def _new_chat(self, model: str) -> str:
@@ -121,15 +108,6 @@ class ZaiProvider(BaseProvider):
     async def stream_chat(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
         await self.ensure_authenticated()
 
-        if self._official_api:
-            payload = {
-                "model": kwargs.get("model", "glm-5.4"),
-                "messages": kwargs.get("messages") or [{"role": "user", "content": message}],
-                "stream": True,
-            }
-            async for chunk in stream_official_chat(self, "/api/paas/v4/chat/completions", payload):
-                yield chunk
-            return
         model = kwargs.get("model", self.DEFAULT_MODEL)
         chat_id = kwargs.get("chat_id") or self._conversation_id
         if not chat_id:

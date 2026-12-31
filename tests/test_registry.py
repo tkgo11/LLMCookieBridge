@@ -101,7 +101,7 @@ def test_provider_base_urls() -> None:
         "duckai": "https://duckduckgo.com",
         "zai": "https://chat.z.ai",
         "kimi": "https://www.kimi.com",
-        "lmarena": "https://api.arena.ai",
+        "lmarena": "https://lmarena.ai",
         "openrouter": "https://openrouter.ai",
         "groq": "https://api.groq.com",
         "together": "https://api.together.xyz",

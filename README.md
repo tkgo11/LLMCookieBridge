@@ -12,7 +12,7 @@
 
 `llm-cookie-bridge` is a lightweight Python library that gives you a single async interface for talking to popular AI web apps through the same authenticated browser sessions you already use.
 
-It currently registers **61 provider adapters**, grouped by category. Registration and passing mocked tests are not evidence of live service compatibility; see the [provider compatibility audit](docs/provider-compatibility.md) for observed results and limitations.
+The goal is Python access to AI web apps through existing browser sessions, not adding official API-key integrations. It currently registers **61 provider adapters**, grouped by category. Registration and passing mocked tests are not evidence of live service compatibility; see the [provider compatibility audit](docs/provider-compatibility.md) for observed results and limitations.
 
 **Major AI web apps**
 
@@ -241,9 +241,9 @@ headers contain no domain information; copy them only from the intended host.
 | `qwen` | Qwen Chat | auth_token | `localStorage.getItem("token")` at chat.qwen.ai |
 | `tongyi` | Tongyi Qianwen | auth_token | `localStorage.getItem("token")` at www.qianwen.com |
 | `duckai` | DuckDuckGo AI | legacy / unverified | Current session bootstrap incompatible; do not automate the consumer service contrary to its terms |
-| `zai` | Z.ai (GLM) | `api_key` / legacy `auth_token` | Explicit official API key or authorized web session; guest flow currently unverified |
+| `zai` | Z.ai (GLM) | web `auth_token` | Authorized web session; guest bootstrap unavailable in audit |
 | `kimi` | Kimi (Moonshot) | auth_token | Access token from a kimi.com session |
-| `lmarena` | Arena (formerly LM Arena) | `auth_token` | Official Arena API key; consumer-site automation is not supported |
+| `lmarena` | Arena (formerly LM Arena) | legacy web | Old domain redirects; consumer automation restricted, live web compatibility unverified |
 | `openrouter` | OpenRouter | auth_token | API key from openrouter.ai/keys |
 | `groq` | GroqCloud | auth_token | API key from console.groq.com |
 | `together` | Together AI | auth_token | API key from api.together.ai settings |
@@ -253,11 +253,11 @@ headers contain no domain information; copy them only from the intended host.
 | `chatglm` | ChatGLM (Zhipu) | auth_token | Web token from chatglm.cn |
 | `sparkdesk` | SparkDesk (iFlytek) | cookies | Session cookies from xinghuo.xfyun.cn |
 | `hailuo` | Hailuo (MiniMax) | auth_token | Web token from hailuo.ai |
-| `iask` | iAsk | `api_key` / legacy web | API key from iAsk account settings; legacy route unverified |
+| `iask` | iAsk | legacy web | Anonymous web session; route returned HTTP 406 in audit |
 | `scira` | Scira | none | Current UI-message SSE and legacy Vercel data-protocol stream |
 | `komo` | Komo | none | Anonymous |
 | `andi` | Andi | none | Anonymous |
-| `felo` | Felo | `api_key` / legacy web | Explicit Felo API key; legacy route currently unavailable in audit |
+| `felo` | Felo | cookies / anonymous web | Legacy web route returned HTTP 404 in audit |
 | `devv` | Devv | none | Anonymous dev-focused search |
 | `venice` | Venice AI | none | Anonymous, privacy-focused |
 | `deepai` | DeepAI | none | Anonymous |
@@ -283,21 +283,6 @@ headers contain no domain information; copy them only from the intended host.
 | `cody` | Sourcegraph Cody | auth_token | Sourcegraph access token |
 | `ai360` | 360 Zhinao | cookies | Session cookies from bot.n.cn |
 | `abacus` | Abacus ChatLLM | cookies | Session cookies from apps.abacus.ai |
-
-### Official API alternatives (explicit opt-in; may incur charges)
-
-These are documented provider APIs, not a way to obtain free web-chat access or bypass service safeguards. Supply keys only through local environment variables or a secrets manager; never paste them into chat, commit them, or send web cookies to API hosts. The library never automatically switches a web session to a potentially billed API.
-
-```python
-import os
-
-arena = LLMCookieBridge.create("lmarena", auth_token=os.environ["ARENA_API_KEY"])
-zai = LLMCookieBridge.create("zai", api_key=os.environ["ZAI_API_KEY"])
-felo = LLMCookieBridge.create("felo", api_key=os.environ["FELO_API_KEY"])
-iask = LLMCookieBridge.create("iask", api_key=os.environ["IASK_API_KEY"])
-```
-
-Arena now requires its official key because consumer-site automated access is restricted. The Arena and Z.ai official routes stream text; the Felo and iAsk official search/query routes return a complete answer as one normalized chunk (not token streaming). For Arena and Z.ai multi-turn API calls, provide the documented `messages` list yourself. Reflect the actual provider account's terms and billing entitlement, and obtain keys through its normal account setup. For the current validation status of these routes, see the audit.
 
 Notable provider options: `poe` accepts `bot=`, `coze` accepts `bot_id=`,
 `meta` accepts `birthday=` for anonymous ToS, and most providers accept

@@ -59,7 +59,7 @@ def _params():
         ("felo", {}, TXT),
         ("devv", {}, TXT),
         ("deepai", {}, TXT),
-        ("lmarena", {"auth_token": "t"}, OAI),
+        ("lmarena", {}, TXT),
         ("venice", {}, '{"kind": "response", "content": "Hello"}\n'),
         ("scira", {}, '0:"Hello"\n'),
         ("bolt", {}, '{"type": "text-delta", "textDelta": "Hello"}\n'),
@@ -248,7 +248,7 @@ async def test_empty_stream_yields_done() -> None:
         return httpx.Response(200, text="data: [DONE]\n\n")
 
     bridge = LLMCookieBridge.create(
-        "komo", transport=httpx.MockTransport(handler)
+        "lmarena", transport=httpx.MockTransport(handler)
     )
     chunks = []
     async with bridge:

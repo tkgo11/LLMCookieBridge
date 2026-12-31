@@ -4,7 +4,7 @@ Observed on 2026-12-30 from one cloud network. Initial base `2a9db6b`; this repa
 
 ## Results
 
-Scira's new server event shape and the stale parser were reproduced and repaired; real text returned afterward. Pi answered both the initial and post-repair live probes. The documented API modes for Arena, Z.ai, Felo and iAsk were implemented against their published contracts and tested with mocks only, **not** authenticated live requests; they can incur charges. Existing legacy adapters have not been certified by this work. No temporary accounts, false ages, CAPTCHA solving, or paid API calls were made.
+Scira's new server event shape and the stale parser were reproduced and repaired; real text returned afterward. Pi answered both the initial and post-repair live probes. This repair is restricted to browser-session web adapters. Official API-key integrations are out of scope; none of the four affected legacy web adapters is certified by this work. No temporary accounts, false ages, CAPTCHA solving, or paid API calls were made.
 
 ## All 61 registry entries
 
@@ -30,7 +30,7 @@ Scira's new server event shape and the stale parser were reproduced and repaired
 | `devv` | 503 | Network unavailable | 503 upstream connection timeout. |
 | `doubao` | 302 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `duckai` | 200 | Blocked by protocol / policy | Legacy status response lacks required token; no challenge solving or consumer automation workaround. |
-| `felo` | 308 | Official API option / mocked only | Legacy chat endpoint returned 404. Explicit official key enables documented query API. |
+| `felo` | 308 | Legacy web route unavailable | Legacy chat endpoint returned 404. |
 | `gemini` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `genspark` | 403 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `githubmodels` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
@@ -38,11 +38,11 @@ Scira's new server event shape and the stale parser were reproduced and repaired
 | `groq` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `hailuo` | 301 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `huggingface` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
-| `iask` | 200 | Official API option / mocked only | Legacy endpoint returned 406. Explicit official key enables documented query API. |
+| `iask` | 200 | Legacy web route unverified | Legacy endpoint returned 406; exact cause undetermined. |
 | `kagi` | 302 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `kimi` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `komo` | 200 | Legacy route unavailable | 404 Not Found; reviewed public materials do not establish a general-chat API for this adapter. |
-| `lmarena` | 301 | Official API / mocked only | Legacy domain redirected to arena.ai; consumer automation restricted. Official API key now required. |
+| `lmarena` | 301 | Legacy web route unavailable | Legacy domain redirected to arena.ai; consumer automation restricted. |
 | `lovable` | 403 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `lumo` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `merlin` | 403 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
@@ -70,12 +70,11 @@ Scira's new server event shape and the stale parser were reproduced and repaired
 | `wrtn` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
 | `you` | 200 | Login required | 401 Unauthorized. |
 | `yuanbao` | 200 | Authentication needed / live unverified | No authorized credentials available; root status alone is not chat evidence. |
-| `zai` | 200 | Official API option / mocked only | Legacy guest and chat creation returned 404, final call 403; no fake session. Explicit official key enables documented chat API. |
+| `zai` | 200 | Legacy web route unavailable | Legacy guest and chat creation returned 404, final call 403; no fake session. |
 
 ## Sources and scope
 
-- [Arena consumer terms](https://help.arena.ai/articles/5629909088-terms-of-use) restrict programmatic consumer use; [official API](https://platform.arena.ai/docs/api) is a separate, potentially billed surface.
-- [Z.ai API](https://docs.z.ai/api-reference/introduction), [Felo Search API](https://openapi.felo.ai/docs/api-reference/chat), [iAsk API](https://docs.iask.ai/guide/iaskai-api) provide documented contracts.
+- [Arena consumer terms](https://help.arena.ai/articles/5629909088-terms-of-use) restrict programmatic consumer use.
 - [Andi public API](https://docs.andiai.com/) exposes search rather than a chat-completion contract.
 - [Duck.ai terms](https://duckduckgo.com/duckai/privacy-terms) restrict automated querying and circumventing safeguards; the changed bootstrap is not a reason to defeat protections.
 - [AI SDK UI-message SSE](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) explains the Scira wire format.
