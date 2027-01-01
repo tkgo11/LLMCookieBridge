@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from llm_cookie_bridge import AuthenticationError, LLMCookieBridge
+from llm_cookie_bridge import AuthenticationError, BridgeError, LLMCookieBridge, ParseError, ProviderResponseError
 
 
 @pytest.mark.asyncio
@@ -95,3 +95,65 @@ def test_characterai_instantiation() -> None:
         transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})),
     )
     assert bridge.provider.provider_name == "characterai"
+
+
+def _creation_bridge(create_response: httpx.Response, generation_response: httpx.Response) -> LLMCookieBridge:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chats/":
+            return httpx.Response(200, json={"chats": []})
+        if request.url.path == "/chat/":
+            return create_response
+        if request.url.path == "/turn/candidate/":
+            return generation_response
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    return LLMCookieBridge.create(
+        "characterai", auth_token="fake", character_id="char",
+        transport=httpx.MockTransport(handler), retry_max_attempts=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_creation_http_failure_raises() -> None:
+    bridge = _creation_bridge(httpx.Response(500, text="failed"), httpx.Response(200))
+    async with bridge:
+        with pytest.raises(ProviderResponseError, match="HTTP 500"):
+            await bridge.chat("hello")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"chat": {}}, {"chat": {"chat_id": 123}}])
+async def test_malformed_creation_response_raises(body: dict) -> None:
+    bridge = _creation_bridge(httpx.Response(200, json=body), httpx.Response(200))
+    async with bridge:
+        with pytest.raises(ParseError, match="creation"):
+            await bridge.chat("hello")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    '{"error": "rejected"}',
+    '',
+    '{"turn": {"candidates": [{"raw_content": "partial", "is_final": false}]}}',
+])
+async def test_generation_error_or_truncation_raises(body: str) -> None:
+    bridge = _creation_bridge(
+        httpx.Response(200, json={"chat": {"chat_id": "new"}}),
+        httpx.Response(200, text=body),
+    )
+    async with bridge:
+        with pytest.raises(BridgeError):
+            await bridge.chat("hello")
+
+
+@pytest.mark.asyncio
+async def test_new_chat_normal_flow() -> None:
+    frame = {"turn": {"candidates": [{"raw_content": "Hello", "is_final": True}]}}
+    bridge = _creation_bridge(
+        httpx.Response(200, json={"chat": {"chat_id": "new"}}),
+        httpx.Response(200, text=json.dumps(frame)),
+    )
+    async with bridge:
+        response = await bridge.chat("hello")
+    assert response.text == "Hello"
+    assert response.conversation_id == "new"

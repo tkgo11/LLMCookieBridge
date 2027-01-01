@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from ..exceptions import AuthenticationError
+from ..exceptions import AuthenticationError, BridgeError, ParseError, ProviderResponseError
 from ..sse import iter_lines
 from ..types import ChatChunk
 from ..utils import random_uuid
@@ -118,18 +118,20 @@ class CharacterAIProvider(BaseProvider):
         if chat_id:
             return chat_id
 
-        # Check for existing chats with this character
+        # An empty list is the only lookup result that calls for a new chat.
+        resp = await self._chat_request("GET", f"{self.base_url}/chats/?character_ids={character_id}")
         try:
-            resp = await self.client.get(
-                f"{self.base_url}/chats/?character_ids={character_id}",
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                chats = data.get("chats") or []
-                if chats:
-                    return chats[0]["chat_id"]
-        except (httpx.HTTPError, AttributeError, IndexError, KeyError, TypeError, ValueError):
-            pass
+            data = resp.json()
+            chats = data["chats"]
+            if not isinstance(chats, list):
+                raise TypeError("chats is not a list")
+            if chats:
+                existing_id = chats[0]["chat_id"]
+                if not isinstance(existing_id, str) or not existing_id:
+                    raise ValueError("invalid chat_id")
+                return existing_id
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise ParseError("CharacterAI returned malformed chat metadata") from exc
 
         # Create a new chat via REST (uses POST to neo.character.ai)
         new_chat_id = random_uuid()
@@ -146,20 +148,28 @@ class CharacterAIProvider(BaseProvider):
             "with_greeting": True,
         }
 
-        resp = await self.client.post(
-            f"{self.base_url}/chat/",
+        resp = await self._chat_request(
+            "POST", f"{self.base_url}/chat/",
             content=json.dumps(create_payload),
             headers={"content-type": "application/json"},
         )
-        if resp.status_code >= 400:
-            # Fall back to just using the generated UUID
-            return new_chat_id
         try:
-            data = resp.json()
-            chat = data.get("chat") or {}
-            return chat.get("chat_id") or new_chat_id
-        except (AttributeError, TypeError, ValueError):
-            return new_chat_id
+            created_id = resp.json()["chat"]["chat_id"]
+            if not isinstance(created_id, str) or not created_id:
+                raise ValueError("invalid chat_id")
+            return created_id
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ParseError("CharacterAI returned a malformed chat creation response") from exc
+
+    async def _chat_request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        try:
+            return await self.request(method, url, **kwargs)
+        except ProviderResponseError as exc:
+            if exc.status_code in (401, 403):
+                raise AuthenticationError("CharacterAI authentication was rejected") from exc
+            raise
+        except httpx.HTTPError as exc:
+            raise BridgeError("CharacterAI chat request failed") from exc
 
     async def stream_chat(self, message: str, **kwargs: Any) -> AsyncIterator[ChatChunk]:
         await self.ensure_authenticated()
@@ -232,9 +242,18 @@ class CharacterAIProvider(BaseProvider):
             "user_name": "",
         }
 
-        # Use the streaming endpoint
-        latest_text = ""
+        try:
+            async for chunk in self._stream_generation(turn_payload, chat_id):
+                yield chunk
+        except ProviderResponseError as exc:
+            if exc.status_code in (401, 403):
+                raise AuthenticationError("CharacterAI authentication was rejected") from exc
+            raise
+        except httpx.HTTPError as exc:
+            raise BridgeError("CharacterAI generation request failed") from exc
 
+    async def _stream_generation(self, turn_payload: dict[str, Any], chat_id: str) -> AsyncIterator[ChatChunk]:
+        latest_text = ""
         async with self.stream_request(
             "POST",
             f"{self.base_url}/turn/candidate/",
@@ -252,8 +271,12 @@ class CharacterAIProvider(BaseProvider):
                 # Character.AI returns newline-delimited JSON
                 try:
                     data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+                except json.JSONDecodeError as exc:
+                    raise ParseError("CharacterAI returned malformed generation data") from exc
+                if not isinstance(data, dict):
+                    raise ParseError("CharacterAI returned malformed generation data")
+                if data.get("error"):
+                    raise BridgeError("CharacterAI generation returned an error")
 
                 turn = data.get("turn") or {}
                 author = (turn.get("author") or {})
@@ -290,10 +313,4 @@ class CharacterAIProvider(BaseProvider):
                     )
                     return
 
-        yield ChatChunk(
-            provider=self.provider_name,
-            text=latest_text,
-            delta="",
-            done=True,
-            conversation_id=chat_id,
-        )
+        raise BridgeError("CharacterAI generation stream ended before completion")
