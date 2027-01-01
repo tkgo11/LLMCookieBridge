@@ -4,13 +4,16 @@ import asyncio
 import codecs
 import math
 import os
+import re
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 
 import httpx
 
-from .exceptions import BridgeError
+from ._limits import MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
+from .exceptions import BridgeError, ParseError
 from .redaction import redact
 
 
@@ -28,6 +31,7 @@ class SSEEvent:
 
 DEFAULT_IDLE_TIMEOUT = 30.0
 IDLE_TIMEOUT_ENV = "LLM_COOKIE_BRIDGE_IDLE_TIMEOUT"
+_LINE_END = re.compile(rb"[\r\n]")
 
 
 def resolve_idle_timeout(value: float | None = None) -> float:
@@ -89,34 +93,58 @@ async def iter_bytes(response: httpx.Response) -> AsyncIterator[bytes]:
 
 
 async def iter_text(response: httpx.Response) -> AsyncIterator[str]:
+    """Decode incrementally while limiting stream and individual line bytes."""
     decoder = codecs.getincrementaldecoder(response.encoding or "utf-8")(errors="replace")
-    async for chunk in iter_bytes(response):
-        text = decoder.decode(chunk)
+    total = 0
+    line_bytes = 0
+    try:
+        async with aclosing(iter_bytes(response)) as chunks:
+            async for chunk in chunks:
+                start = 0
+                while start < len(chunk):
+                    match = _LINE_END.search(chunk, start)
+                    end = match.start() if match else len(chunk)
+                    size = end - start
+                    line_bytes += size
+                    total += size + (end < len(chunk))
+                    if total > MAX_STREAM_BYTES:
+                        raise ParseError("Provider stream exceeds byte limit")
+                    if line_bytes > MAX_SSE_LINE_BYTES:
+                        raise ParseError("Provider stream line exceeds byte limit")
+                    if end < len(chunk):
+                        line_bytes = 0
+                        end += 1
+                    text = decoder.decode(chunk[start:end])
+                    if text:
+                        yield text
+                    start = end
+        text = decoder.decode(b"", final=True)
         if text:
             yield text
-    text = decoder.decode(b"", final=True)
-    if text:
-        yield text
+    except ParseError:
+        await response.aclose()
+        raise
 
 
 async def iter_lines(response: httpx.Response) -> AsyncIterator[str]:
     """Read lines while resetting the idle timeout whenever data arrives."""
     buffer = ""
-    async for text in iter_text(response):
-        buffer += text
-        while True:
-            lf = buffer.find("\n")
-            cr = buffer.find("\r")
-            positions = [pos for pos in (lf, cr) if pos >= 0]
-            if not positions:
-                break
-            pos = min(positions)
-            if buffer[pos] == "\r" and pos == len(buffer) - 1:
-                break
-            line = buffer[:pos]
-            skip = 2 if buffer[pos:pos + 2] == "\r\n" else 1
-            buffer = buffer[pos + skip:]
-            yield line
+    async with aclosing(iter_text(response)) as texts:
+        async for text in texts:
+            buffer += text
+            while True:
+                lf = buffer.find("\n")
+                cr = buffer.find("\r")
+                positions = [pos for pos in (lf, cr) if pos >= 0]
+                if not positions:
+                    break
+                pos = min(positions)
+                if buffer[pos] == "\r" and pos == len(buffer) - 1:
+                    break
+                line = buffer[:pos]
+                skip = 2 if buffer[pos:pos + 2] == "\r\n" else 1
+                buffer = buffer[pos + skip:]
+                yield line
     if buffer.endswith("\r"):
         yield buffer[:-1]
     elif buffer:

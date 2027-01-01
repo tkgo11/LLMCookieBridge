@@ -75,3 +75,45 @@ async def test_invalid_json_warns_and_stream_continues():
     with pytest.warns(RuntimeWarning, match="Invalid JSON in SSE data"):
         result = [obj async for obj in iter_sse_json(response(b'data: {broken}\n\ndata: {"ok": true}\n\n'))]
     assert result == [{"ok": True}]
+
+
+@pytest.mark.parametrize('kind', ['line', 'stream'])
+async def test_shared_parser_rejects_oversized_response_and_closes(kind):
+    from llm_cookie_bridge._limits import MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
+    from llm_cookie_bridge.exceptions import ParseError
+    from llm_cookie_bridge.sse import iter_lines
+
+    chunks = ([b'x' * (MAX_SSE_LINE_BYTES + 1)] if kind == 'line'
+              else [(b'x' * (MAX_SSE_LINE_BYTES - 1) + b'\n')] * (MAX_STREAM_BYTES // MAX_SSE_LINE_BYTES) + [b'x'])
+    stream = Chunks(*chunks)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=stream)
+    )) as client:
+        response = await client.send(client.build_request('GET', 'https://example.test'), stream=True)
+        with pytest.raises(ParseError, match='byte limit'):
+            async for _ in iter_lines(response):
+                pass
+        assert response.is_closed
+
+
+async def test_split_crlf_and_fragmented_utf8():
+    from llm_cookie_bridge.sse import iter_lines
+
+    result = [line async for line in iter_lines(response(b'\xe2', b'\x82', b'\xac\r', b'\nnext\r', b'end\n'))]
+    assert result == ['€', 'next', 'end']
+
+
+async def test_early_termination_does_not_read_later_chunks():
+    from llm_cookie_bridge.sse import iter_lines
+
+    class Guarded(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'first\n'
+            raise AssertionError('read beyond requested line')
+
+    resp = response()
+    resp.stream = Guarded()
+    iterator = iter_lines(resp)
+    assert await anext(iterator) == 'first'
+    await iterator.aclose()
+    await resp.aclose()

@@ -4,6 +4,7 @@ import pytest
 
 from llm_cookie_bridge._limits import MAX_ERROR_SNIPPET_BYTES, MAX_SSE_LINE_BYTES, MAX_STREAM_BYTES
 from llm_cookie_bridge.exceptions import ParseError, ProviderResponseError
+from llm_cookie_bridge import sse
 from llm_cookie_bridge.providers import _common
 from llm_cookie_bridge.providers.base import BaseProvider
 
@@ -44,7 +45,7 @@ async def test_oversized_line_rejected_before_end(parser):
 
 @pytest.mark.parametrize("parser", [_common.iter_sse_json, _common.iter_jsonl])
 async def test_stream_total_includes_skipped_lines_and_delimiters(parser, monkeypatch):
-    monkeypatch.setattr(_common, "MAX_STREAM_BYTES", 8)
+    monkeypatch.setattr(sse, "MAX_STREAM_BYTES", 8)
     response = httpx.Response(200, stream=Body([b'bad\r\n', b'bad\n']))
     with pytest.raises(ParseError):
         _ = [item async for item in parser(response)]
