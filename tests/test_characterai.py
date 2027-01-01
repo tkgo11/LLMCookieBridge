@@ -95,3 +95,92 @@ def test_characterai_instantiation() -> None:
         transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})),
     )
     assert bridge.provider.provider_name == "characterai"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user", "expected_id"),
+    [
+        ({"id": "12345", "username": "testuser", "name": "Test User"}, "12345"),
+        ({"username": "testuser", "name": "Test User"}, "testuser"),
+    ],
+)
+async def test_characterai_refresh_valid_user(user: dict, expected_id: str) -> None:
+    bridge = LLMCookieBridge.create(
+        "characterai",
+        auth_token="fake-token",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"user": {"user": user}})
+        ),
+    )
+    async with bridge:
+        await bridge.provider.refresh()
+        assert bridge.provider._auth_state["user_id"] == expected_id
+        assert bridge.provider._auth_state["name"] == "Test User"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        "null",
+        "[]",
+        '"text"',
+        "{}",
+        '{"user": {"user": {"id": "", "username": ""}}}',
+        "<html>not JSON</html>",
+        '{"user": {"user": {"id": "unknown"}}}',
+    ],
+)
+@pytest.mark.parametrize("previously_authenticated", [False, True])
+async def test_characterai_refresh_rejects_malformed_user(
+    body: str, previously_authenticated: bool
+) -> None:
+    bridge = LLMCookieBridge.create(
+        "characterai",
+        auth_token="fake-token",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+    )
+    if previously_authenticated:
+        bridge.provider._auth_state.update(user_id="old-id", name="Old Name")
+    async with bridge:
+        with pytest.raises(AuthenticationError, match="malformed user information"):
+            await bridge.provider.refresh(force=True)
+        assert not bridge.provider._auth_state.get("user_id")
+        assert "name" not in bridge.provider._auth_state
+
+
+@pytest.mark.asyncio
+async def test_characterai_refresh_falls_back_after_server_error() -> None:
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if len(hosts) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"user": {"user": {"id": "123"}}})
+
+    bridge = LLMCookieBridge.create(
+        "characterai", auth_token="fake-token", transport=httpx.MockTransport(handler)
+    )
+    async with bridge:
+        await bridge.provider.refresh()
+        assert bridge.provider._auth_state["user_id"] == "123"
+    assert hosts == ["plus.character.ai", "character.ai"]
+
+
+@pytest.mark.asyncio
+async def test_characterai_refresh_stops_on_unauthorized() -> None:
+    hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(401)
+
+    bridge = LLMCookieBridge.create(
+        "characterai", auth_token="fake-token", transport=httpx.MockTransport(handler)
+    )
+    async with bridge:
+        with pytest.raises(AuthenticationError, match="invalid or expired"):
+            await bridge.provider.refresh()
+    assert hosts == ["plus.character.ai"]
