@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import quote
 
 from ..exceptions import AuthenticationError
 from ..sse import iter_lines
@@ -145,7 +146,7 @@ class QwenProvider(BaseProvider):
 
         async with self.stream_request(
             "POST",
-            f"{self._COMPLETIONS_PATH}?chat_id={chat_id}",
+            f"{self._COMPLETIONS_PATH}?chat_id={quote(str(chat_id), safe='')}",
             content=compact_json(payload),
             headers={
                 "content-type": "application/json",

@@ -105,11 +105,26 @@ class CharacterAIProvider(BaseProvider):
             )
         try:
             data = response.json()
-            user = data.get("user", {}).get("user", {})
-            self._auth_state["user_id"] = user.get("id") or user.get("username", "")
-            self._auth_state["name"] = user.get("name", "")
-        except (AttributeError, TypeError, ValueError):
-            self._auth_state["user_id"] = "unknown"
+            outer_user = data.get("user") if isinstance(data, dict) else None
+            user = outer_user.get("user") if isinstance(outer_user, dict) else None
+            if not isinstance(user, dict):
+                raise ValueError("missing user object")
+            user_id = user.get("id") or user.get("username")
+            if (
+                not isinstance(user_id, (str, int))
+                or isinstance(user_id, bool)
+                or not str(user_id).strip()
+                or str(user_id) == "unknown"
+            ):
+                raise ValueError("missing usable user id or username")
+        except ValueError as exc:
+            self._auth_state.pop("user_id", None)
+            self._auth_state.pop("name", None)
+            raise AuthenticationError(
+                "CharacterAI authentication failed: malformed user information response."
+            ) from exc
+        self._auth_state["user_id"] = user_id
+        self._auth_state["name"] = user.get("name", "")
 
     async def _get_or_create_chat(
         self, character_id: str, chat_id: str | None

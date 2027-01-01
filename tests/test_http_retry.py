@@ -33,8 +33,8 @@ def request_mode(request: pytest.FixtureRequest) -> str:
 
 async def send(provider: BaseProvider, request_mode: str, **kwargs: Any) -> httpx.Response:
     if request_mode == "request":
-        return await provider.request("POST", "/chat", **kwargs)
-    async with provider.stream_request("POST", "/chat", **kwargs) as response:
+        return await provider.request("GET", "/chat", **kwargs)
+    async with provider.stream_request("GET", "/chat", **kwargs) as response:
         await response.aread()
         return response
 

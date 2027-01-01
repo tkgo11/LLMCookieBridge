@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import enum
 import functools
 import random
@@ -43,6 +44,35 @@ DEFAULT_USER_AGENT = (
 )
 RESERVED_HEADERS = {"authorization", "cookie", "host", "origin", "referer"}
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+_IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"}
+
+
+class _RefreshClient(SafeAsyncClient):
+    """Give the refresh task a private cookie jar while requests keep using the shared jar."""
+
+    refresh_task: asyncio.Task[None] | None = None
+    refresh_cookies: httpx.Cookies | None = None
+
+    @property
+    def cookies(self) -> httpx.Cookies:
+        if self.refresh_cookies is not None and asyncio.current_task() is self.refresh_task:
+            return self.refresh_cookies
+        return self._cookies
+
+    @cookies.setter
+    def cookies(self, cookies: httpx.CookieTypes) -> None:
+        self._cookies = httpx.Cookies(cookies)
+
+
+def _cookie_map(cookies: httpx.Cookies) -> dict[tuple[str, str, str], Any]:
+    return {(cookie.domain, cookie.path, cookie.name): cookie for cookie in cookies.jar}
+
+
+def _copy_cookies(cookies: httpx.Cookies) -> httpx.Cookies:
+    result = httpx.Cookies()
+    for cookie in cookies.jar:
+        result.jar.set_cookie(copy.deepcopy(cookie))
+    return result
 
 
 def _retry_after_seconds(value: str) -> float | None:
@@ -207,7 +237,7 @@ class BaseProvider(ABC):
         self._message_id: str | None = None
         merged_cookies = merge_cookies(parse_cookie_header(cookie_header), cookies)
         merged_headers = _sanitize_headers(headers)
-        self._client = SafeAsyncClient(
+        self._client = _RefreshClient(
             base_url=self.base_url,
             headers=merged_headers,
             cookies=merged_cookies,
@@ -329,19 +359,30 @@ class BaseProvider(ABC):
             task.exception()  # Retrieve the error even if all callers were cancelled.
 
     async def _refresh_with_rollback(self, refresh: Callable[[], Awaitable[None]]) -> None:
-        cookies = httpx.Cookies(self.client.cookies)
+        cookies = _copy_cookies(self._client.cookies)
+        self._client.refresh_cookies = _copy_cookies(cookies)
+        self._client.refresh_task = asyncio.current_task()
         auth_state = self._shared_auth_state.copy()
         self._refresh_auth_state = auth_state.copy()
         headers = self.client.headers.copy()
         try:
             await refresh()
         except BaseException:
-            self.client.cookies.clear()
-            self.client.cookies.update(cookies)
             self.client.headers.clear()
             self.client.headers.update(headers)
             raise
         else:
+            before = _cookie_map(cookies)
+            after = _cookie_map(self._client.refresh_cookies)
+            shared = self._client._cookies.jar
+            for domain, path, name in before.keys() - after.keys():
+                try:
+                    shared.clear(domain, path, name)
+                except KeyError:
+                    pass
+            for key, cookie in after.items():
+                if key not in before or vars(before[key]) != vars(cookie):
+                    shared.set_cookie(copy.deepcopy(cookie))
             # Commit only refresh-owned changes, preserving concurrent chat updates.
             for key in auth_state.keys() - self._refresh_auth_state.keys():
                 self._shared_auth_state.pop(key, None)
@@ -349,6 +390,8 @@ class BaseProvider(ABC):
                 if key not in auth_state or auth_state[key] != value:
                     self._shared_auth_state[key] = value
         finally:
+            self._client.refresh_cookies = None
+            self._client.refresh_task = None
             self._refresh_auth_state = None
 
     @abstractmethod
@@ -425,10 +468,11 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool = True,
+        retry_on_transient: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
         async with self._request_with_retries(
-            method, url, retry_on_auth=retry_on_auth, stream=False, **kwargs
+            method, url, retry_on_auth=retry_on_auth, retry_on_transient=retry_on_transient, stream=False, **kwargs
         ) as response:
             # Preserve httpx's normal buffered Response interface for callers.
             response._content = await _read_bounded(
@@ -442,10 +486,11 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool = True,
+        retry_on_transient: bool = True,
         **kwargs: Any,
     ) -> AbstractAsyncContextManager[httpx.Response]:
         return self._request_with_retries(
-            method, url, retry_on_auth=retry_on_auth, stream=True, **kwargs
+            method, url, retry_on_auth=retry_on_auth, retry_on_transient=retry_on_transient, stream=True, **kwargs
         )
 
     @asynccontextmanager
@@ -455,6 +500,7 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool,
+        retry_on_transient: bool,
         stream: bool,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
@@ -483,7 +529,13 @@ class BaseProvider(ABC):
                 recover_auth = retry_on_auth and status in {401, 403}
                 if recover_auth:
                     await response.aclose()
-                elif replayable and retries_left and status in _RETRYABLE_STATUSES:
+                elif (
+                    retry_on_transient
+                    and method.upper() in _IDEMPOTENT_METHODS
+                    and replayable
+                    and retries_left
+                    and status in _RETRYABLE_STATUSES
+                ):
                     delay = _retry_after_seconds(response.headers.get("Retry-After", ""))
                     if delay is None:
                         jitter = min(self._retry_jitter, self._retry_max_delay - backoff)

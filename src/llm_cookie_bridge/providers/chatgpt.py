@@ -1,15 +1,41 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ..exceptions import AuthenticationError
+from ..exceptions import AuthenticationError, BridgeError, RateLimitError
+from ..redaction import redact
 from ..sse import iter_sse
 from ..types import ChatChunk
 from ..utils import compact_json, compute_delta, random_uuid
 from ..verification import VerificationError, VerificationFailure
 from .base import VerifiedProvider, _serialized_verify
+
+
+_ERROR_TYPES = {"error", "moderation", "moderation_error", "rate_limit", "rate_limit_error"}
+
+
+def _stream_error(event_type: str, data: str, item: Any) -> BridgeError | None:
+    event_type = event_type.lower().replace("-", "_")
+    payload_type = item.get("type") if isinstance(item, dict) else None
+    payload_type = payload_type.lower().replace("-", "_") if isinstance(payload_type, str) else ""
+    if not (
+        event_type in _ERROR_TYPES
+        or payload_type in _ERROR_TYPES
+        or (isinstance(item, dict) and item.get("error") not in (None, False, ""))
+    ):
+        return None
+
+    # Only inspect explicit error events; ordinary assistant text may mention these words.
+    details = f"{event_type} {data}".lower().replace("_", " ").replace("-", " ")
+    message = f"ChatGPT stream error: {redact(data)}"
+    if re.search(r"\b(unauthorized|unauthenticated|authentication|invalid token|expired token|token expired|token has expired|invalid api key|401|403)\b", details):
+        return AuthenticationError(message)
+    if re.search(r"\b(rate limit|rate limited|too many requests|usage limit|429)\b", details):
+        return RateLimitError(message)
+    return BridgeError(message)
 
 
 class ChatGPTProvider(VerifiedProvider):
@@ -90,6 +116,14 @@ class ChatGPTProvider(VerifiedProvider):
                 try:
                     item = json.loads(event.data)
                 except json.JSONDecodeError:
+                    error = _stream_error(event.event, event.data, None)
+                    if error:
+                        raise error
+                    continue
+                error = _stream_error(event.event, event.data, item)
+                if error:
+                    raise error
+                if not isinstance(item, dict):
                     continue
                 message_obj = item.get("message") or {}
                 author = (message_obj.get("author") or {}).get("role")

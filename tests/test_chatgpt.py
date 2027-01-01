@@ -7,10 +7,73 @@ import pytest
 
 from llm_cookie_bridge import (
     AuthenticationError,
+    BridgeError,
     LLMCookieBridge,
+    RateLimitError,
     VerificationError,
     VerificationFailure,
 )
+
+
+def _stream_bridge(body: str) -> LLMCookieBridge:
+    return LLMCookieBridge.create(
+        "chatgpt",
+        access_token="test-token",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=body)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "exception"),
+    [
+        ('data: {"error": {"message": "private failure"}}\n\n', BridgeError),
+        ('event: error\ndata: private failure\n\n', BridgeError),
+        ('data: {"type": "moderation", "message": "private rejection"}\n\n', BridgeError),
+        ('event: rate-limit\ndata: private limit\n\n', RateLimitError),
+        ('data: {"error": {"code": "token_expired", "message": "private token"}}\n\n', AuthenticationError),
+    ],
+)
+async def test_chatgpt_stream_errors_are_raised_and_redacted(body: str, exception: type[Exception]) -> None:
+    async with _stream_bridge(body) as bridge:
+        with pytest.raises(exception) as caught:
+            await bridge.chat("hello")
+    assert type(caught.value) is exception
+    assert "private" not in str(caught.value)
+    assert "<redacted sha256:" in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_stream_skips_benign_events_and_preserves_deltas() -> None:
+    def message(text: str) -> str:
+        return "data: " + json.dumps({"conversation_id": "conv", "message": {
+            "id": "msg", "author": {"role": "assistant"}, "content": {"parts": [text]}
+        }}) + "\n\n"
+
+    body = (
+        ': keepalive\n\nevent: ping\ndata: {}\n\ndata: not-json\n\n'
+        'data: null\n\ndata: {"type": "status"}\n\n'
+        + message("Hello") + message("Hello world") + 'data: [DONE]\n\n'
+    )
+    async with _stream_bridge(body) as bridge:
+        chunks = [chunk async for chunk in bridge.stream("hello")]
+    assert [(chunk.text, chunk.delta, chunk.done) for chunk in chunks] == [
+        ("Hello", "Hello", False), ("Hello world", " world", False),
+        ("Hello world", "", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_stream_error_after_delta_does_not_finish_successfully() -> None:
+    body = ('data: {"message": {"author": {"role": "assistant"}, '
+            '"content": {"parts": ["partial"]}}}\n\n'
+            'event: error\ndata: failure\n\n')
+    async with _stream_bridge(body) as bridge:
+        chunks = []
+        with pytest.raises(BridgeError):
+            async for chunk in bridge.stream("hello"):
+                chunks.append(chunk)
+    assert len(chunks) == 1 and chunks[0].text == "partial" and not chunks[0].done
 
 
 @pytest.mark.asyncio

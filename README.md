@@ -465,9 +465,11 @@ retrying.
 Pass these options to a provider constructor or to `LLMCookieBridge.create(...)`.
 The attempt limit must be a positive integer and delays must be finite and non-negative.
 
-Both buffered and streaming requests retry HTTP 429, 500, 502, 503, and 504 for
-replayable request bodies, including chat POSTs. Iterator and multipart uploads are
-excluded from transient retries. A valid `Retry-After` (seconds or HTTP-date) takes
+Both buffered and streaming requests retry HTTP 429, 500, 502, 503, and 504 only for
+idempotent HTTP methods (GET, HEAD, OPTIONS, TRACE, PUT, and DELETE) with
+replayable request bodies. POST, PATCH, iterator and multipart uploads are
+excluded from transient retries. The You.com chat GET is also excluded because
+it starts a conversation turn. A valid `Retry-After` (seconds or HTTP-date) takes
 precedence over backoff. If it exceeds the delay cap, the bridge raises
 `ProviderResponseError` for that response. Invalid headers use exponential backoff
 with jitter. A 401 or 403 still allows one authentication recovery independently

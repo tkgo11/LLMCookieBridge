@@ -9,10 +9,11 @@ from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote
 
+from .._limits import DEFAULT_MAX_RESPONSE_BYTES
 from ..exceptions import AuthenticationError
 from ..sse import iter_lines
 from ..types import ChatChunk
-from .base import BaseProvider
+from .base import BaseProvider, _read_bounded
 
 _GRAPH_DOC_ID = "7783822248314888"
 
@@ -62,15 +63,18 @@ class MetaAIProvider(BaseProvider):
         if self._auth_state.get("ready") and not force:
             return
         # Fetch the Meta AI home page to collect required tokens.
-        response = await self.client.get(
-            "/",
+        async with self.client.stream(
+            "GET", "/",
             headers={"accept": "text/html,application/xhtml+xml"},
-        )
-        if response.status_code >= 400:
-            raise AuthenticationError(
-                f"Meta AI bootstrap failed: HTTP {response.status_code}"
+        ) as response:
+            if response.status_code >= 400:
+                raise AuthenticationError(
+                    f"Meta AI bootstrap failed: HTTP {response.status_code}"
+                )
+            response._content = await _read_bounded(
+                response, DEFAULT_MAX_RESPONSE_BYTES, truncate=False
             )
-        text = response.text
+            text = response.text
         if "AbraGeoBlockedError" in text:
             raise AuthenticationError(
                 "Meta AI is not available in your country/region."
@@ -129,8 +133,8 @@ class MetaAIProvider(BaseProvider):
                 if value
             }
         )
-        response = await self.client.post(
-            "/api/graphql/",
+        async with self.client.stream(
+            "POST", "/api/graphql/",
             data={
                 "lsd": lsd,
                 "fb_api_caller_class": "RelayModern",
@@ -151,10 +155,13 @@ class MetaAIProvider(BaseProvider):
                 "x-asbd-id": "129477",
                 "alt-used": "www.meta.ai",
             },
-        )
-        if response.status_code >= 400:
-            # Non-fatal; proceed without access_token
-            return
+        ) as response:
+            if response.status_code >= 400:
+                # Non-fatal; proceed without access_token
+                return
+            response._content = await _read_bounded(
+                response, DEFAULT_MAX_RESPONSE_BYTES, truncate=False
+            )
         try:
             data = response.json()
             token = (
