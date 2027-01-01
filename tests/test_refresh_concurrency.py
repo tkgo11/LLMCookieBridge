@@ -486,3 +486,52 @@ async def test_cached_auth_recovers_after_joining_failed_explicit_refresh() -> N
         assert bridge.provider._auth_state["access_token"] == "new"
     assert calls == ["session=stale", "session=stale", "session=fresh"]
     assert callbacks == 1
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_refresh_cookie_changes_are_isolated_from_concurrent_responses(fails: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/resource"
+        return httpx.Response(200, headers=[
+            ("set-cookie", "chat=updated; Path=/"),
+            ("set-cookie", "new_chat=added; Path=/"),
+        ])
+
+    async with asyncio.timeout(5), LLMCookieBridge.create(
+        "chatgpt", transport=httpx.MockTransport(handler),
+    ) as bridge:
+        provider = bridge.provider
+        jar = provider.client.cookies
+        jar.set("chat", "old", domain="chatgpt.com", path="/")
+        jar.set("changed", "old", domain="chatgpt.com", path="/")
+        jar.set("removed", "old", domain="chatgpt.com", path="/")
+
+        async def refresh() -> None:
+            provider.client.cookies.set("changed", "refresh", domain="chatgpt.com", path="/")
+            provider.client.cookies.delete("removed", domain="chatgpt.com", path="/")
+            provider.client.cookies.set("new_refresh", "added", domain="chatgpt.com", path="/")
+            started.set()
+            await release.wait()
+            if fails:
+                raise AuthenticationError("refresh failed")
+
+        from llm_cookie_bridge.providers.base import _RefreshMode
+
+        task = asyncio.create_task(provider._run_auth_refresh(refresh, _RefreshMode.AUTHENTICATE))
+        await started.wait()
+        await provider.request("GET", "/resource")
+        release.set()
+        if fails:
+            with pytest.raises(AuthenticationError, match="refresh failed"):
+                await task
+        else:
+            await task
+
+        assert jar.get("chat", domain="chatgpt.com", path="/") == "updated"
+        assert jar.get("new_chat", domain="chatgpt.com", path="/") == "added"
+        assert jar.get("changed", domain="chatgpt.com", path="/") == ("old" if fails else "refresh")
+        assert jar.get("removed", domain="chatgpt.com", path="/") == ("old" if fails else None)
+        assert jar.get("new_refresh", domain="chatgpt.com", path="/") == (None if fails else "added")
