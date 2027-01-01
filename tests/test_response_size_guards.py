@@ -94,3 +94,12 @@ async def test_success_body_limit_and_normal_response(monkeypatch):
         assert response.text == '1234'
         with pytest.raises(ParseError):
             await provider.request('GET', '/')
+
+
+@pytest.mark.parametrize('parser', [_common.iter_sse_json, _common.iter_jsonl])
+async def test_oversized_line_after_cr_is_rejected_and_closed(parser):
+    stream = Body([b'ignored\r', b'\n' + b'x' * (MAX_SSE_LINE_BYTES + 1)])
+    response = httpx.Response(200, stream=stream)
+    with pytest.raises(ParseError, match='line exceeds byte limit'):
+        _ = [item async for item in parser(response)]
+    assert response.is_closed and stream.closed

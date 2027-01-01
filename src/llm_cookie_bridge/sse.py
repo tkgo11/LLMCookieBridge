@@ -129,8 +129,12 @@ async def iter_text(response: httpx.Response) -> AsyncIterator[str]:
 async def iter_lines(response: httpx.Response) -> AsyncIterator[str]:
     """Read lines while resetting the idle timeout whenever data arrives."""
     buffer = ""
+    pending_lf = False
     async with aclosing(iter_text(response)) as texts:
         async for text in texts:
+            if pending_lf:
+                text = text.removeprefix("\n")
+                pending_lf = False
             buffer += text
             while True:
                 lf = buffer.find("\n")
@@ -139,15 +143,14 @@ async def iter_lines(response: httpx.Response) -> AsyncIterator[str]:
                 if not positions:
                     break
                 pos = min(positions)
-                if buffer[pos] == "\r" and pos == len(buffer) - 1:
-                    break
                 line = buffer[:pos]
-                skip = 2 if buffer[pos:pos + 2] == "\r\n" else 1
-                buffer = buffer[pos + skip:]
+                pending_lf = buffer[pos] == "\r"
+                buffer = buffer[pos + 1:]
+                if pending_lf and buffer:
+                    buffer = buffer.removeprefix("\n")
+                    pending_lf = False
                 yield line
-    if buffer.endswith("\r"):
-        yield buffer[:-1]
-    elif buffer:
+    if buffer:
         yield buffer
 
 

@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from llm_cookie_bridge.sse import iter_sse
-from llm_cookie_bridge.providers._common import iter_sse_json
+from llm_cookie_bridge.providers._common import iter_jsonl, iter_sse_json
 
 
 class Chunks(httpx.AsyncByteStream):
@@ -117,3 +117,35 @@ async def test_early_termination_does_not_read_later_chunks():
     assert await anext(iterator) == 'first'
     await iterator.aclose()
     await resp.aclose()
+
+
+@pytest.mark.parametrize('parser,payload,expected', [
+    (iter_sse_json, b'data: [DONE]\r', []),
+    (iter_sse_json, b'data: {"x":1}\r', [{'x': 1}]),
+    (iter_jsonl, b'{"x":1}\r', [{'x': 1}]),
+])
+async def test_cr_terminated_provider_line_does_not_wait_for_more_data(parser, payload, expected):
+    class Guarded(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield payload
+            raise AssertionError('read past CR-terminated line')
+
+    resp = httpx.Response(200, stream=Guarded())
+    iterator = parser(resp)
+    if expected:
+        assert await anext(iterator) == expected[0]
+    else:
+        with pytest.raises(StopAsyncIteration):
+            await anext(iterator)
+    await iterator.aclose()
+    await resp.aclose()
+
+
+@pytest.mark.parametrize('chunks', [
+    (b'first\r\nsecond\r\nthird\n',),
+    (b'first\r', b'\nsecond\r', b'\nthird\n'),
+])
+async def test_crlf_does_not_emit_extra_lines(chunks):
+    from llm_cookie_bridge.sse import iter_lines
+
+    assert [line async for line in iter_lines(response(*chunks))] == ['first', 'second', 'third']
