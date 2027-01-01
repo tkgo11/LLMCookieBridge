@@ -105,6 +105,7 @@ class YouProvider(BaseProvider):
         async with self.stream_request(
             "GET",
             "/api/streamingSearch",
+            retry_on_transient=False,
             params=params,
             headers={
                 "accept": "text/event-stream",

@@ -44,6 +44,7 @@ DEFAULT_USER_AGENT = (
 )
 RESERVED_HEADERS = {"authorization", "cookie", "host", "origin", "referer"}
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+_IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"}
 
 
 class _RefreshClient(SafeAsyncClient):
@@ -467,10 +468,11 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool = True,
+        retry_on_transient: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
         async with self._request_with_retries(
-            method, url, retry_on_auth=retry_on_auth, stream=False, **kwargs
+            method, url, retry_on_auth=retry_on_auth, retry_on_transient=retry_on_transient, stream=False, **kwargs
         ) as response:
             # Preserve httpx's normal buffered Response interface for callers.
             response._content = await _read_bounded(
@@ -484,10 +486,11 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool = True,
+        retry_on_transient: bool = True,
         **kwargs: Any,
     ) -> AbstractAsyncContextManager[httpx.Response]:
         return self._request_with_retries(
-            method, url, retry_on_auth=retry_on_auth, stream=True, **kwargs
+            method, url, retry_on_auth=retry_on_auth, retry_on_transient=retry_on_transient, stream=True, **kwargs
         )
 
     @asynccontextmanager
@@ -497,6 +500,7 @@ class BaseProvider(ABC):
         url: str,
         *,
         retry_on_auth: bool,
+        retry_on_transient: bool,
         stream: bool,
         **kwargs: Any,
     ) -> AsyncIterator[httpx.Response]:
@@ -525,7 +529,13 @@ class BaseProvider(ABC):
                 recover_auth = retry_on_auth and status in {401, 403}
                 if recover_auth:
                     await response.aclose()
-                elif replayable and retries_left and status in _RETRYABLE_STATUSES:
+                elif (
+                    retry_on_transient
+                    and method.upper() in _IDEMPOTENT_METHODS
+                    and replayable
+                    and retries_left
+                    and status in _RETRYABLE_STATUSES
+                ):
                     delay = _retry_after_seconds(response.headers.get("Retry-After", ""))
                     if delay is None:
                         jitter = min(self._retry_jitter, self._retry_max_delay - backoff)
