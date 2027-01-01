@@ -94,3 +94,52 @@ async def test_meta_token_extraction() -> None:
 def test_meta_instantiation() -> None:
     bridge = LLMCookieBridge.create("meta")
     assert bridge.provider.provider_name == "meta"
+
+
+@pytest.mark.parametrize("endpoint", ["refresh", "tos"])
+async def test_meta_oversized_response_is_rejected(endpoint, monkeypatch) -> None:
+    from llm_cookie_bridge.exceptions import ParseError
+    from llm_cookie_bridge.providers import meta
+
+    monkeypatch.setattr(meta, "DEFAULT_MAX_RESPONSE_BYTES", 4)
+
+    class Body(httpx.AsyncByteStream):
+        def __init__(self):
+            self.read_count = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in (b"1234", b"5", b"never read"):
+                self.read_count += 1
+                yield chunk
+
+        async def aclose(self):
+            self.closed = True
+
+    body = Body()
+    async with meta.MetaAIProvider(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=body))
+    ) as provider:
+        with pytest.raises(ParseError, match="response exceeds byte limit"):
+            if endpoint == "refresh":
+                await provider.refresh()
+            else:
+                await provider._accept_tos("lsd", "", "", "")
+    assert body.read_count == 2
+    assert body.closed
+
+
+async def test_meta_small_refresh_and_tos_responses() -> None:
+    from llm_cookie_bridge.providers.meta import MetaAIProvider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text='"LSD",[],{"token":"lsd"}')
+        return httpx.Response(200, json={"data": {"xab_abra_accept_terms_of_service": {
+            "new_temp_user_auth": {"access_token": "token"}
+        }}})
+
+    async with MetaAIProvider(transport=httpx.MockTransport(handler)) as provider:
+        await provider.refresh()
+        assert provider._auth_state["lsd"] == "lsd"
+        assert provider._auth_state["access_token"] == "token"
